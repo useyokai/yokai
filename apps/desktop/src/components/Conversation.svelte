@@ -29,7 +29,7 @@
           <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
         </Message>
         <Message speaker="Yokai" {avatar}>
-          <Bubble variant="secondary"><p class="message-text">{turn.reply}</p></Bubble>
+          <p class="message-text reply-text">{turn.reply}</p>
         </Message>
       </div>
     {/each}
@@ -41,10 +41,10 @@
         </Message>
         {#if pending.provisional_reply !== null}
           <Message speaker="Yokai" {avatar}>
-            <Bubble variant="outline">
+            <div class="provisional-reply">
               <p class="provisional-label">Provisional response</p>
-              <p class="message-text">{pending.provisional_reply}</p>
-            </Bubble>
+              <p class="message-text reply-text">{pending.provisional_reply}</p>
+            </div>
           </Message>
         {/if}
       </div>
@@ -60,7 +60,12 @@
   .transcript, .turn { display: grid; gap: 1.1rem; }
   .transcript { padding-block: 1.05rem 1.4rem; }
   .message-text { white-space: pre-wrap; }
+  .reply-text { line-height: 1.55; }
   .pending-phase { color: var(--yokai-accent-amber); }
+  .provisional-reply {
+    border-inline-start: var(--yokai-stroke-thin) solid var(--yokai-line);
+    padding-inline-start: .75rem;
+  }
   .provisional-label {
     margin-block-end: .25rem;
     color: var(--yokai-accent-amber);

@@ -13,7 +13,7 @@
   let { align = 'start', speaker, time, avatar, footer, children, class: className, ...rest }: Props = $props();
 </script>
 
-<article {...rest} class={['message', className]} data-slot="message" data-align={align} data-footer={Boolean(footer)}>
+<article {...rest} class={['message', className]} data-slot="message" data-align={align}>
   {#if avatar}
     <div class="message-avatar" data-slot="message-avatar">{@render avatar()}</div>
   {/if}
@@ -32,8 +32,7 @@
 <style>
   .message { display: flex; width: 100%; min-width: 0; gap: .75rem; }
   .message[data-align='end'] { flex-direction: row-reverse; }
-  .message-avatar { flex: none; align-self: end; display: flex; }
-  .message[data-footer='true'] .message-avatar { margin-block-end: 1.5rem; }
+  .message-avatar { flex: none; align-self: start; display: flex; }
   .message-content { display: flex; min-width: 0; width: 100%; flex-direction: column; gap: .5rem; overflow-wrap: anywhere; }
   .message[data-align='end'] .message-content { align-items: flex-end; }
   .message-header, .message-footer {
