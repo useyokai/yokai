@@ -1,62 +1,80 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import type { ViewSnapshot } from '../generated/desktop-contract';
   import { pendingLabel } from '../view';
+  import Avatar from './Avatar.svelte';
+  import Bubble from './Bubble.svelte';
+  import CopyMessage from './CopyMessage.svelte';
+  import Marker from './Marker.svelte';
+  import Message from './Message.svelte';
+  import MessageScroller from './MessageScroller.svelte';
 
   let { snapshot }: { snapshot: ViewSnapshot | null } = $props();
-  let scroller: HTMLDivElement | undefined = $state();
-  let following = $state(true);
   const conversation = $derived(snapshot?.conversation);
   const pending = $derived(snapshot?.pending);
-
-  function syncScroll() {
-    if (scroller) following = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
-  }
-
-  function jumpToLatest() {
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    following = true;
-  }
-
-  $effect(() => {
-    const revision = snapshot?.revision;
-    if (revision !== undefined && following) {
-      void tick().then(() => { if (following) jumpToLatest(); });
-    }
-  });
 </script>
 
-<section class="conversation" aria-label="Conversation">
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the transcript.) -->
-  <div class="transcript" bind:this={scroller} onscroll={syncScroll}
-    role="region" aria-label="Messages" tabindex="0">
+{#snippet avatar()}
+  <Avatar size="sm">
+    <span class="yokai-mark avatar-mark" aria-hidden="true"></span>
+  </Avatar>
+{/snippet}
+
+<MessageScroller labelledBy="conversation-title">
+  <div class="chat-column transcript">
     {#if conversation && !conversation.at_history_end}
-      <p class="quiet history-note">This view shows part of the conversation history.</p>
+      <Marker variant="separator">This view shows part of the conversation history.</Marker>
     {/if}
     {#each conversation?.committed ?? [] as turn (turn.message_id)}
-      <article class="turn" aria-label="Committed exchange">
-        <p class="prompt">{turn.prompt}</p>
-        <p class="reply">{turn.reply}</p>
-      </article>
+      <div class="turn" role="group" aria-label="Committed exchange">
+        <Message align="end" speaker="You">
+          <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
+          {#snippet footer()}<CopyMessage text={turn.prompt} />{/snippet}
+        </Message>
+        <Message speaker="Yokai" {avatar}>
+          <p class="message-text reply-text">{turn.reply}</p>
+          {#snippet footer()}<CopyMessage text={turn.reply} />{/snippet}
+        </Message>
+      </div>
     {/each}
     {#if pending}
-      <article class="turn" aria-label="Original pending exchange">
-        <p class="prompt">{pending.prompt}</p>
-        <p class="quiet">{pendingLabel[pending.phase]}</p>
+      <div class="turn" role="group" aria-label="Original pending exchange">
+        <Message align="end" speaker="You">
+          <Bubble variant="outline"><p class="message-text">{pending.prompt}</p></Bubble>
+          {#snippet footer()}<span class="pending-phase">{pendingLabel[pending.phase]}</span>{/snippet}
+        </Message>
         {#if pending.provisional_reply !== null}
-          <div class="provisional">
-            <p class="quiet">Provisional response</p>
-            <p class="reply">{pending.provisional_reply}</p>
-          </div>
+          <Message speaker="Yokai" {avatar}>
+            <div class="provisional-reply">
+              <p class="provisional-label">Provisional response</p>
+              <p class="message-text reply-text">{pending.provisional_reply}</p>
+            </div>
+          </Message>
         {/if}
-      </article>
+      </div>
     {:else if !conversation?.committed.length}
       <div class="empty">
         <h2>Start a conversation</h2>
       </div>
     {/if}
   </div>
-  {#if !following}
-    <button class="jump" type="button" onclick={jumpToLatest}>Jump to latest</button>
-  {/if}
-</section>
+</MessageScroller>
+
+<style>
+  .transcript, .turn { display: grid; gap: 1.1rem; }
+  .transcript { padding-block: 1.05rem 1.4rem; }
+  .message-text { white-space: pre-wrap; }
+  .reply-text { line-height: 1.55; }
+  .pending-phase { color: var(--yokai-accent-amber); }
+  .provisional-reply {
+    border-inline-start: var(--yokai-stroke-thin) solid var(--yokai-line);
+    padding-inline-start: .75rem;
+  }
+  .provisional-label {
+    margin-block-end: .25rem;
+    color: var(--yokai-accent-amber);
+    font-size: var(--text-yokai-xs);
+  }
+  .avatar-mark { width: 1.15rem; }
+  .empty { margin-block-start: 2rem; }
+  .empty h2 { font: italic 900 var(--text-yokai-xl)/var(--text-yokai-xl--line-height) var(--font-yokai); }
+</style>

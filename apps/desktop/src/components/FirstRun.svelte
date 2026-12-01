@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { SetupState } from '../generated/desktop-contract';
+  import Button from './Button.svelte';
 
   let { state, create, check, failed, oncreate, oncheck }: {
     state: SetupState;
@@ -39,7 +40,7 @@
             ? 'Yokai could not confirm the original setup. Your setup has been kept.'
             : 'Check the existing setup to continue.'}
         </p>
-        <button type="button" disabled={!check} onclick={oncheck}>Check setup</button>
+        <Button disabled={!check} onclick={oncheck}>Check setup</Button>
       {/if}
     </div>
   {/if}
@@ -60,9 +61,9 @@
     display: grid;
     justify-items: start;
     box-sizing: border-box;
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    background: var(--panel);
+    border: var(--yokai-stroke-thin) solid var(--yokai-line);
+    border-radius: var(--yokai-radius-box);
+    background: var(--yokai-surface);
     text-align: left;
   }
 
@@ -73,6 +74,8 @@
   .new-instance {
     gap: 0.45rem;
     padding: 1.25rem;
+    background-image: var(--yokai-hatch);
+    cursor: pointer;
   }
 
   .setup-recovery {
@@ -82,12 +85,18 @@
   }
 
   .new-instance:hover:enabled {
-    border-color: var(--accent);
-    background: var(--surface);
+    border-color: var(--yokai-accent);
+    background-color: var(--yokai-raised);
+  }
+
+  .new-instance:disabled { cursor: default; opacity: .54; }
+  .new-instance:focus-visible {
+    outline: var(--yokai-stroke-thin) solid var(--yokai-focus);
+    outline-offset: var(--yokai-inset);
   }
 
   .plus {
-    color: var(--accent);
+    color: var(--yokai-accent);
     font-size: 2rem;
     font-weight: 500;
     line-height: 1;
@@ -95,8 +104,10 @@
 
   .card-title, h2 {
     color: inherit;
-    font-weight: 650;
-    line-height: 1.2;
+    font-family: var(--font-yokai);
+    font-style: italic;
+    font-weight: 900;
+    line-height: 1.1;
   }
 
   .card-title {
@@ -108,7 +119,7 @@
   }
 
   .card-description, .setup-message {
-    color: var(--muted);
+    color: var(--yokai-text-2);
   }
 
   .card-description {

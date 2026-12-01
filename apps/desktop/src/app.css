@@ -1,79 +1,66 @@
 @import "tailwindcss" source(none);
+@import "@fontsource-variable/montserrat/wght-italic.css";
+@import "@fontsource-variable/outfit/wght.css";
+@import "./yokai-tokens.css";
 
 :root {
   color-scheme: dark;
-  font-family: "Segoe UI", system-ui, sans-serif;
-  color: #f3f1fb;
-  background: #111017;
-  --panel: #1a1922;
-  --surface: #24222e;
-  --line: #403c50;
-  --muted: #b9b4c8;
-  --accent: #d7c4ff;
+  color: var(--yokai-text);
+  background: var(--yokai-ground);
 }
 
-body { margin: 0; }
-h1, h2, p { margin: 0; }
-button, textarea { font: inherit; }
-button {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  color: inherit;
-  background: var(--surface);
-  padding: 0.5rem 0.75rem;
-  cursor: pointer;
+body {
+  margin: 0;
+  font: 500 var(--text-yokai-md)/var(--text-yokai-md--line-height) var(--font-yokai-text);
+  font-synthesis: none;
 }
-button:hover:enabled { border-color: var(--accent); }
-button:disabled { cursor: default; opacity: 0.55; }
-:where(button, textarea, [tabindex]):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .desktop {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
-  height: 100dvh;
+  grid-template-rows: auto minmax(0, 1fr);
   min-height: 300px;
+  height: 100dvh;
 }
 .titlebar {
-  padding: 0.7rem 1.25rem;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
+  display: flex;
+  min-height: 3.3rem;
+  gap: .55rem;
+  align-items: center;
+  border-bottom: 1px solid var(--yokai-line);
+  padding: .4rem 1.25rem;
+  background: var(--yokai-surface);
 }
-.titlebar h1 { font-size: 1.04rem; font-weight: 650; }
-.conversation { position: relative; min-height: 0; }
-.transcript { height: 100%; overflow: auto; padding: 1rem max(1rem, calc((100% - 700px) / 2)); }
-.transcript:focus-visible { outline-offset: -3px; }
-.empty { margin: 3rem 0 0; }
-.empty h2 { font-size: 1.5rem; margin-bottom: 0.4rem; }
-.quiet { color: var(--muted); font-size: 0.875rem; }
-.history-note { margin: 0 0 1.3rem; }
-.turn { display: grid; gap: 0.8rem; margin: 0 0 1.6rem; }
-.prompt, .reply { white-space: pre-wrap; overflow-wrap: anywhere; }
-.prompt { justify-self: end; max-width: 88%; background: var(--surface); border-radius: 14px; padding: 0.7rem 0.9rem; }
-.provisional { border-left: 2px solid var(--accent); padding-left: 0.75rem; }
-.provisional > .quiet { margin: 0 0 0.35rem; }
-.jump { position: absolute; right: 1.25rem; bottom: 0.8rem; }
-
-.input-dock {
-  border-top: 1px solid var(--line);
-  padding: 0.75rem max(1rem, calc((100% - 700px) / 2)) 1rem;
-  background: var(--panel);
-}
-.connection, .composer-footer { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem 1rem; flex-wrap: wrap; }
-.connection { margin-bottom: 0.6rem; min-height: 2rem; }
-.connection-label { font-size: 0.875rem; font-weight: 600; }
-.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.composer { display: grid; gap: 0.5rem; }
-.composer label { font-size: 0.875rem; }
-.composer textarea {
+.titlebar h1 { font: italic 900 1.5rem/1 var(--font-yokai); letter-spacing: -.055em; }
+.yokai-mark {
   display: block;
-  width: 100%;
-  padding: 0.75rem;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #14131a;
-  color: inherit;
-  resize: none;
+  flex: none;
+  width: 1.65rem;
+  aspect-ratio: 1;
+  background: var(--yokai-accent);
+  clip-path: polygon(0 4%, 30% 16%, 50% 39%, 70% 16%, 100% 4%, 78% 49%, 58% 69%, 49% 96%, 30% 75%, 37% 57%, 17% 36%);
 }
-.composer-footer { min-height: 2.25rem; }
-.composer-footer .actions { margin-left: auto; }
-.primary { background: var(--accent); color: #241943; border-color: var(--accent); font-weight: 650; }
+.chat-pane {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+}
+.chat-column { width: min(calc(100% - 3rem), 43rem); margin-inline: auto; }
+.input-dock {
+  border-top: 1px solid var(--yokai-line);
+  padding-block: .6rem 1rem;
+  background: var(--yokai-surface);
+}
+.quiet { color: var(--yokai-text-2); font-size: var(--text-yokai-sm); }
+
+@media (max-width: 34rem) {
+  .titlebar { padding-inline: .8rem; }
+  .chat-column { width: calc(100% - 1.35rem); }
+}
+@media (max-height: 34rem) {
+  .chat-pane { grid-template-rows: auto minmax(3rem, 1fr) minmax(0, max-content); }
+  .input-dock {
+    overflow-y: auto;
+    padding-block: .35rem .6rem;
+  }
+}
