@@ -1,7 +1,9 @@
 # Yokai desktop
 
-The Windows desktop opens one pre-enrolled local Instance. Use **Connect**
-with a fresh desktop profile.
+On first launch, select **New Instance** to create a local Instance. Yokai
+starts its pinned companion runtime and saves enrollment after it authenticates
+and confirms the runtime is running. If setup is interrupted, select **Check
+setup** to check the original launch. An existing enrollment opens as before.
 
 **Pre-alpha.** The desktop enrollment, restoration records and native
 bridge types may change between revisions. Use disposable test data and
@@ -23,8 +25,8 @@ cannot be confirmed, Yokai stays open and shows the status.
 
 ## Enrollment
 
-Trusted setup prepares the runtime and the desktop enrollment. See the
-[local runtime contract](../../docs/m1-local-runtime.md#enrollment-and-trust) for the
+For a pre-enrolled Instance, trusted setup prepares the runtime and desktop
+enrollment. See the [local runtime contract](../../docs/m1-local-runtime.md#enrollment-and-trust) for the
 mutual executable pins, Instance identity, and process ownership requirements.
 
 Place `enrollment.json` in the desktop's application-local data directory
@@ -74,6 +76,22 @@ npm.cmd ci --offline --ignore-scripts --no-audit --no-fund
 node node_modules/vite/bin/vite.js build
 cargo build --manifest-path native/Cargo.toml -p yokai-desktop --bin yokai-desktop --target x86_64-pc-windows-msvc --frozen --locked --offline
 ```
+
+For first-run support in a development build, build the companion runtime
+from the same revision and embed its SHA-256 in the desktop at build time.
+From this directory, with the default Cargo target directories:
+
+```powershell
+cargo build --manifest-path ../../Cargo.toml -p yokai-exec --bin yokai-runtime --target x86_64-pc-windows-msvc --frozen --locked --offline
+$runtime = Resolve-Path '../../target/x86_64-pc-windows-msvc/debug/yokai-runtime.exe'
+$env:YOKAI_RUNTIME_SHA256 = (Get-FileHash -LiteralPath $runtime).Hash.ToLowerInvariant()
+cargo build --manifest-path native/Cargo.toml -p yokai-desktop --bin yokai-desktop --target x86_64-pc-windows-msvc --frozen --locked --offline
+Copy-Item -LiteralPath $runtime -Destination 'native/target/x86_64-pc-windows-msvc/debug/yokai-runtime.exe'
+```
+
+The first-run build expects `yokai-runtime.exe` alongside the desktop
+executable. Keep the binaries together. A setup whose launch identity
+cannot be confirmed stays on the recovery screen for investigation.
 
 After building the renderer, run the automated native desktop checks with
 a fresh local directory for synthetic restoration records. The tests retain

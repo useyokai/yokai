@@ -5,8 +5,9 @@
   import Composer from './components/Composer.svelte';
   import ConnectionStatus from './components/ConnectionStatus.svelte';
   import Conversation from './components/Conversation.svelte';
+  import FirstRun from './components/FirstRun.svelte';
 
-  type Action = 'connect' | 'submit' | 'reconcile' | 'saveDraft';
+  type Action = 'connect' | 'submit' | 'reconcile' | 'saveDraft' | 'createInstance' | 'checkSetup';
 
   let snapshot = $state.raw<ViewSnapshot | null>(null);
   let draft = $state('');
@@ -88,6 +89,14 @@
       const allowed = snapshot?.availability;
       let next: ViewSnapshot;
       switch (action) {
+        case 'createInstance':
+          if (!allowed?.create_instance) return;
+          next = await desktop.createInstance();
+          break;
+        case 'checkSetup':
+          if (!allowed?.check_setup) return;
+          next = await desktop.checkSetup();
+          break;
         case 'connect':
           if (!allowed?.connect) return;
           next = await desktop.connect();
@@ -123,27 +132,38 @@
   }
 </script>
 
-<main class="desktop" aria-label="Yokai conversation">
+<main class="desktop" aria-label={snapshot?.setup ? "Yokai first run" : "Yokai conversation"}>
   <header class="titlebar"><h1>Yokai</h1></header>
-  <Conversation {snapshot} />
-  <div class="input-dock">
-    <ConnectionStatus
-      {snapshot}
-      {nativeAvailable}
-      {degraded}
-      {actionBusy}
-      onconnect={() => void act('connect')}
-      onreconcile={() => void act('reconcile')}
+  {#if snapshot?.setup}
+    <FirstRun
+      state={snapshot.setup}
+      create={snapshot.availability.create_instance && !degraded && !actionBusy}
+      check={snapshot.availability.check_setup && !degraded && !actionBusy}
+      failed={snapshot.failure !== null || degraded}
+      oncreate={() => void act('createInstance')}
+      oncheck={() => void act('checkSetup')}
     />
-    <Composer
-      {draft}
-      {bytes}
-      {canSubmit}
-      {canSave}
-      {feedback}
-      onedit={edit}
-      onsubmit={() => void act('submit')}
-      onsave={() => void act('saveDraft')}
-    />
-  </div>
+  {:else}
+    <Conversation {snapshot} />
+    <div class="input-dock">
+      <ConnectionStatus
+        {snapshot}
+        {nativeAvailable}
+        {degraded}
+        {actionBusy}
+        onconnect={() => void act('connect')}
+        onreconcile={() => void act('reconcile')}
+      />
+      <Composer
+        {draft}
+        {bytes}
+        {canSubmit}
+        {canSave}
+        {feedback}
+        onedit={edit}
+        onsubmit={() => void act('submit')}
+        onsave={() => void act('saveDraft')}
+      />
+    </div>
+  {/if}
 </main>

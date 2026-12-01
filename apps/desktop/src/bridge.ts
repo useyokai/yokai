@@ -9,6 +9,8 @@ export const hasNativeHost = isTauri;
 
 export const desktop = {
   snapshot: () => invoke<ViewSnapshot>('view_snapshot'),
+  createInstance: () => invoke<ViewSnapshot>('create_instance'),
+  checkSetup: () => invoke<ViewSnapshot>('check_setup'),
   connect: () => invoke<ViewSnapshot>('connect'),
   submit: (request: SubmitRequest) => invoke<ViewSnapshot>('submit', { request }),
   reconcile: () => invoke<ViewSnapshot>('reconcile'),

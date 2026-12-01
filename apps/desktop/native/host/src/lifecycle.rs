@@ -18,20 +18,24 @@ use windows::{
         },
     },
 };
-use crate::{connection::{Bridge, RuntimeInput}, intent::ordinary};
+use crate::{connection::{Bridge, RuntimeInput}, first_run::Setup, intent::ordinary};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct DesktopEnrollment {
-    version: u32,
-    webview_version: String,
-    runtime: RuntimeInput,
+pub(crate) struct DesktopEnrollment {
+    pub(crate) version: u32,
+    pub(crate) webview_version: String,
+    pub(crate) runtime: RuntimeInput,
+    #[serde(default)]
+    pub(crate) auto_connect: bool,
 }
 
 pub struct Launch {
     pub client: PathBuf,
     pub profile: PathBuf,
-    pub runtime: RuntimeInput,
+    pub runtime: Option<RuntimeInput>,
+    pub(crate) setup: Option<Setup>,
+    pub(crate) auto_connect: bool,
     webview_version: String,
     native_log: PathBuf,
 }
@@ -40,6 +44,28 @@ impl Launch {
     pub fn from_app_data(app_data: &Path) -> Result<Self, String> {
         const MAX_ENROLLMENT_BYTES: usize = 8192;
         let path = app_data.join("enrollment.json");
+        if crate::first_run::missing(&path).map_err(|_| "Cannot inspect desktop enrollment.")? {
+            let mut version = PWSTR::null();
+            // The system loader selects the same default runtime that the normal WebView uses.
+            // Life::sample still checks the actual version and profile before enabling setup.
+            com(unsafe { GetAvailableCoreWebView2BrowserVersionString(
+                windows::core::PCWSTR::null(), &mut version,
+            ) })?;
+            let version = webview2_com::take_pwstr(version);
+            validate_webview_version(&version)?;
+            let setup = Setup::new(app_data, version.clone())?;
+            let launch_id = yokai_platform::random_instance_id()
+                .map_err(|_| "Cannot allocate a desktop launch identity.")?;
+            return Ok(Self {
+                client: setup.root.join("client"),
+                profile: setup.root.join("profile"),
+                native_log: setup.root.join("evidence").join(format!("desktop-native-{launch_id}.jsonl")),
+                runtime: None,
+                setup: Some(setup),
+                auto_connect: false,
+                webview_version: version,
+            });
+        }
         ordinary(&path, false)?;
         let mut bytes = Vec::new();
         File::open(path)
@@ -49,15 +75,12 @@ impl Launch {
             return Err("Desktop enrollment exceeds bound.".into());
         }
 
-        let DesktopEnrollment { version, webview_version, runtime } =
+        let DesktopEnrollment { version, webview_version, runtime, auto_connect } =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid desktop enrollment.")?;
-        if version != 1
-            || webview_version.is_empty()
-            || webview_version.len() > 128
-            || !webview_version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
-            return Err("Invalid desktop enrollment version or WebView2 pin.".into());
+        if version != 1 {
+            return Err("Invalid desktop enrollment version.".into());
         }
+        validate_webview_version(&webview_version)?;
 
         ordinary(&runtime.control, true)?;
         ordinary(&runtime.enrollment.peer_image, false)?;
@@ -80,8 +103,17 @@ impl Launch {
         let launch_id = yokai_platform::random_instance_id()
             .map_err(|_| "Cannot allocate a desktop launch identity.")?;
         let native_log = evidence.join(format!("desktop-native-{launch_id}.jsonl"));
-        Ok(Self { client, profile, runtime, webview_version, native_log })
+        Ok(Self { client, profile, runtime: Some(runtime), setup: None, auto_connect, webview_version, native_log })
     }
+}
+
+fn validate_webview_version(version: &str) -> Result<(), String> {
+    if version.is_empty() || version.len() > 128
+        || !version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return Err("Invalid WebView2 version pin.".into());
+    }
+    Ok(())
 }
 
 thread_local! {

@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Only the packaged conversation document can call the five desktop operations.",
+  "description": "Only the packaged conversation document can call the bounded setup and conversation operations.",
   "local": true,
   "windows": ["main"],
   "permissions": ["desktop-conversation"]

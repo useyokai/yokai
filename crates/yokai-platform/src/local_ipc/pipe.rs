@@ -375,12 +375,20 @@ impl Client {
 }
 
 pub fn replace_file(temporary: &Path, target: &Path) -> io::Result<()> {
+    publish_file(temporary, target, MOVEFILE_REPLACE_EXISTING)
+}
+
+pub fn publish_new_file(temporary: &Path, target: &Path) -> io::Result<()> {
+    publish_file(temporary, target, 0)
+}
+
+fn publish_file(temporary: &Path, target: &Path, flags: u32) -> io::Result<()> {
     if temporary.parent() != target.parent() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected same-directory publication"));
     }
     let temporary = wide(temporary.as_os_str());
     let target = wide(target.as_os_str());
-    if unsafe { MoveFileExW(temporary.as_ptr(), target.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+    if unsafe { MoveFileExW(temporary.as_ptr(), target.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

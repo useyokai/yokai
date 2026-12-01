@@ -4,9 +4,9 @@ use yokai_desktop_contract::*;
 use yokai_ipc::{Endpoint, Enrollment, Remote, Reply, Request, RunStatus};
 use yokai_platform::local_ipc::IoError;
 use crate::auth_diagnostics::{AuthJournal, AuthTicket};
-use crate::{commands::Action, intent::{Phase, Store}, projection::{self, BridgeState, OperationFacts, Replay, Response, Ticket}};
+use crate::{first_run::Setup, commands::Action, intent::{Phase, Store}, projection::{self, BridgeState, OperationFacts, Replay, Response, Ticket}};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeInput { pub control: PathBuf, pub enrollment: Enrollment }
 
@@ -20,19 +20,32 @@ pub struct NativeFacts {
 
 pub struct Bridge {
     // The host retains this after the worker joins, until native browser closure.
-    _guard: Option<Arc<yokai_platform::InstanceLock>>,
+    _guard: Arc<yokai_platform::InstanceLock>,
+    _enrolled_guard: EnrolledGuard,
     shared: Arc<(Mutex<BridgeState>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
     facts: Arc<Mutex<NativeFacts>>,
 }
 
+type EnrolledGuard = Arc<Mutex<Option<Arc<yokai_platform::InstanceLock>>>>;
+
 impl Bridge {
     pub fn start(runtime: Option<RuntimeInput>, client: &std::path::Path) -> Result<Self, String> {
+        Self::start_host(runtime, client, None, false)
+    }
+
+    pub(crate) fn start_host(
+        runtime: Option<RuntimeInput>, client: &std::path::Path,
+        setup: Option<Setup>, auto_connect: bool,
+    ) -> Result<Self, String> {
         let store = runtime.as_ref().map(|r| Store::open(client, &r.enrollment.instance)).transpose()?;
         // Even a WebView-only admission owns the client/profile reservation.
-        let guard = Some(match &store { Some(s)=>s.guard.clone(), None=>crate::intent::acquire_guard(client)? });
+        let guard = match &store { Some(s)=>s.guard.clone(), None=>crate::intent::acquire_guard(client)? };
+        let enrolled_guard = EnrolledGuard::default();
         let pending = store.as_ref().and_then(|s| s.value.intent.as_ref().map(|i| projection::pending(&s.value.instance, i)));
         let mut state = BridgeState::new(runtime.is_some(), store.as_ref().map_or(String::new(), |s| s.value.draft.clone()), pending);
+        state.view.setup = setup.as_ref().map(Setup::state);
+        state.auto_connect = auto_connect;
         if let Some(c) = store.as_ref().and_then(|s| s.value.conversation.clone()) {
             state.view.conversation = Some(ConversationView { conversation_id: c, committed: Vec::new(), history_cursor: None, at_history_end: false });
         }
@@ -42,6 +55,8 @@ impl Bridge {
         let context = Worker {
             shared: shared.clone(),
             facts: facts.clone(),
+            setup,
+            enrolled_guard: enrolled_guard.clone(),
             runtime,
             store,
             remote: None,
@@ -49,7 +64,7 @@ impl Bridge {
             operation: OperationFacts::default(),
         };
         let handle = thread::Builder::new().name("yokai-desktop-remote".into()).spawn(move || context.run()).map_err(|_| "Cannot start desktop worker.")?;
-        Ok(Self { _guard: guard, shared, worker: Mutex::new(Some(handle)), facts })
+        Ok(Self { _guard: guard, _enrolled_guard: enrolled_guard, shared, worker: Mutex::new(Some(handle)), facts })
     }
 
     pub fn admit(&self, action: Action) -> Result<ViewSnapshot, String> {
@@ -129,6 +144,8 @@ impl Bridge {
 struct Worker {
     shared: Arc<(Mutex<BridgeState>, Condvar)>,
     facts: Arc<Mutex<NativeFacts>>,
+    setup: Option<Setup>,
+    enrolled_guard: EnrolledGuard,
     runtime: Option<RuntimeInput>,
     store: Option<Store>,
     remote: Option<Remote>,
@@ -137,8 +154,9 @@ struct Worker {
 }
 
 #[derive(Clone, Copy)]
-enum ConnectPurpose {
+enum ConnectPurpose<'a> {
     RestoreConversation,
+    FirstRun(&'a Endpoint),
     Shutdown,
 }
 
@@ -245,7 +263,7 @@ impl Worker {
         let sequence = self.send(request)?;
         self.receive(sequence, Instant::now()+Duration::from_secs(18))
     }
-    fn connect(&mut self, ticket: &mut Ticket, purpose: ConnectPurpose) -> Result<(), Failure> {
+    fn connect(&mut self, ticket: &mut Ticket, purpose: ConnectPurpose<'_>) -> Result<(), Failure> {
         // Facts guards are released before IPC or any BridgeState operation.
         let auth = self.facts.lock().map_err(|_| Failure::transport())?
             .authentication.begin(ticket.generation).map_err(|_| Failure::transport())?;
@@ -265,7 +283,7 @@ impl Worker {
         &mut self,
         ticket: &mut Ticket,
         auth: AuthTicket,
-        purpose: ConnectPurpose,
+        purpose: ConnectPurpose<'_>,
     ) -> Result<(), Failure> {
         self.open()?;
         let input = self.runtime.as_ref().ok_or_else(Failure::transport)?;
@@ -276,6 +294,7 @@ impl Worker {
                 crate::intent::ordinary(&endpoint_path, false).map_err(|_| Failure::transport())?;
                 yokai_ipc::read_control(&endpoint_path).map_err(|_| Failure::transport())?
             }
+            ConnectPurpose::FirstRun(expected) => expected.clone(),
             // An explicit shutdown may refresh the same authenticated runtime only.
             ConnectPurpose::Shutdown => self.authenticated_endpoint.clone().ok_or_else(Failure::transport)?,
         };
@@ -309,6 +328,39 @@ impl Worker {
         }
         Ok(())
     }
+    fn finish_setup(&mut self, create: bool, ticket: &mut Ticket) -> Result<(), Failure> {
+        self.open()?;
+        let setup = self.setup.clone().ok_or_else(Failure::persistence)?;
+        let prepared = setup.prepare(create).map_err(|error| {
+            eprintln!("Yokai setup could not be confirmed: {error}");
+            Failure::persistence()
+        })?;
+        self.runtime = Some(prepared.runtime.clone());
+        self.connect(ticket, ConnectPurpose::FirstRun(&prepared.endpoint))?;
+        self.open()?;
+
+        let client = setup.prepare_client(&prepared.runtime.enrollment.instance)
+            .map_err(|_| Failure::persistence())?;
+        let store = Store::open(&client, &prepared.runtime.enrollment.instance)
+            .map_err(|_| Failure::persistence())?;
+        {
+            let mut guard = self.enrolled_guard.lock().map_err(|_| Failure::persistence())?;
+            setup.publish(prepared.runtime).map_err(|_| Failure::persistence())?;
+            *guard = Some(store.guard.clone());
+        }
+        self.store = Some(store);
+        let epoch = prepared.endpoint.epoch.runtime_epoch.to_string();
+        self.authenticated_endpoint = Some(prepared.endpoint);
+        self.publish(ticket, |state| {
+            state.has_runtime = true;
+            state.connected = true;
+            state.view.setup = None;
+            state.view.connection = ConnectionState::Connected;
+            state.view.epoch = Some(epoch);
+            state.view.failure = None;
+        })
+    }
+
     fn reconcile(&mut self, ticket: &mut Ticket) -> Result<(), Failure> {
         let record = self.store.as_ref().ok_or_else(Failure::persistence)?.value.clone();
         let conversation = record.conversation.clone().ok_or_else(Failure::transport)?;
@@ -456,7 +508,10 @@ impl Worker {
             };
             let Some((action,mut ticket))=next else { continue; };
             if self.store.as_ref().is_none_or(|s|s.value.intent.is_none()) { self.operation=OperationFacts::default(); }
+            let setting_up = matches!(action, Action::CreateInstance | Action::CheckSetup);
             let outcome=match action {
+                Action::CreateInstance => self.finish_setup(true, &mut ticket),
+                Action::CheckSetup => self.finish_setup(false, &mut ticket),
                 Action::Connect=>self.connect(&mut ticket, ConnectPurpose::RestoreConversation),
                 Action::Reconcile=>self.reconcile(&mut ticket),
                 Action::Submit(text)=>self.submit(text,&mut ticket),
@@ -476,6 +531,13 @@ impl Worker {
                         if let Some(pending)=state.view.pending.as_mut() {
                             if self.operation.accepted_run.is_some() && !matches!(pending.phase,IntentPhase::Held) { pending.phase=IntentPhase::Accepted; }
                             else if !matches!(pending.phase,IntentPhase::DefinitelyRejected|IntentPhase::Accepted|IntentPhase::Held) { pending.phase=IntentPhase::AcceptanceUnknown; }
+                        }
+                        if setting_up {
+                            state.view.setup = if failure.retained {
+                                Some(SetupState::Unavailable)
+                            } else {
+                                self.setup.as_ref().map(Setup::state)
+                            };
                         }
                         state.fail(failure.kind,self.certainty(),failure.retained);
                         let value=state.snapshot();
