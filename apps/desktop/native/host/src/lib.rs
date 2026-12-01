@@ -7,6 +7,8 @@ pub mod projection;
 pub mod connection;
 #[cfg(windows)]
 pub mod lifecycle;
+#[cfg(windows)]
+mod first_run;
 
 #[cfg(windows)]
 pub fn run() -> Result<i32, String> {
@@ -20,7 +22,7 @@ pub fn run() -> Result<i32, String> {
         return Err("WebView2 environment overrides refused.".into());
     }
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![commands::view_snapshot, commands::connect, commands::submit, commands::reconcile, commands::save_draft])
+        .invoke_handler(tauri::generate_handler![commands::view_snapshot, commands::connect, commands::submit, commands::reconcile, commands::save_draft, commands::create_instance, commands::check_setup])
         .menu(|app| {
             let close = MenuItem::with_id(app, "close-window", "Close", true, Some("Ctrl+W"))?;
             let shutdown = MenuItem::with_id(app, "shutdown-runtime", "Shut down runtime", true, None::<&str>)?;
@@ -47,7 +49,9 @@ pub fn run() -> Result<i32, String> {
         .setup(|app| {
             let launch = lifecycle::Launch::from_app_data(&app.path().app_local_data_dir()?)
                 .map_err(std::io::Error::other)?;
-            let bridge = connection::Bridge::start(Some(launch.runtime.clone()), &launch.client)
+            let bridge = connection::Bridge::start_host(
+                launch.runtime.clone(), &launch.client, launch.setup.clone(), launch.auto_connect,
+            )
                 .map_err(std::io::Error::other)?;
             app.manage(bridge);
             let built = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

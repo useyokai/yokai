@@ -134,6 +134,12 @@ fn creation_time(process: HANDLE) -> io::Result<u64> {
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+impl ProcessIdentity {
+    pub fn from_child(child: &std::process::Child) -> io::Result<Self> {
+        Ok(Self { pid: child.id(), creation_time: creation_time(child.as_raw_handle())? })
+    }
+}
+
 pub fn current_identity() -> io::Result<ProcessIdentity> {
     let handle = unsafe { GetCurrentProcess() };
     Ok(ProcessIdentity { pid: unsafe { GetCurrentProcessId() }, creation_time: creation_time(handle)? })
@@ -158,6 +164,18 @@ impl ImagePin {
         if !path.is_absolute() || expected_sha256.len() != 64 {
             return Err(denied("invalid enrolled image"));
         }
+        let (pin, actual) = Self::measure(path)?;
+        if actual != expected_sha256 {
+            return Err(denied("enrolled image digest mismatch"));
+        }
+        Ok(pin)
+    }
+
+    pub fn current_image() -> io::Result<(Self, String)> {
+        Self::measure(&std::env::current_exe()?)
+    }
+
+    fn measure(path: &Path) -> io::Result<(Self, String)> {
         let path = path.canonicalize()?;
         let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path)?;
         if !file.metadata()?.is_file() || file.metadata()?.len() > 64 * 1024 * 1024 {
@@ -172,11 +190,8 @@ impl ImagePin {
             }
             digest.update(&block[..n]);
         }
-        let actual: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        if actual != expected_sha256 {
-            return Err(denied("enrolled image digest mismatch"));
-        }
-        Ok(Self { path, file })
+        let actual = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok((Self { path, file }, actual))
     }
 }
 

@@ -285,3 +285,25 @@ fn explicit_shutdown_stays_open_until_quit_or_close() {
     assert!(state.queued.is_none());
     assert!(state.begin_window_close(true));
 }
+
+
+#[test]
+fn first_run_serializes_create_and_checks_interrupted_setup_without_creating_again() {
+    use yokai_desktop_contract::SetupState;
+    let mut state = BridgeState::new(false, String::new(), None);
+    state.view.setup = Some(SetupState::Ready);
+    assert!(state.reserve(Action::CreateInstance).is_err());
+    assert!(!state.mark_native_ready().unwrap());
+    assert!(state.reserve(Action::CheckSetup).is_err());
+    assert!(state.reserve(Action::CreateInstance).is_ok());
+    assert!(matches!(state.snapshot().unwrap().setup, Some(SetupState::Creating)));
+    assert!(state.reserve(Action::CreateInstance).is_err());
+    assert!(!state.begin_window_close(false));
+
+    let mut resumed = BridgeState::new(false, String::new(), None);
+    resumed.view.setup = Some(SetupState::Interrupted);
+    assert!(!resumed.mark_native_ready().unwrap());
+    assert!(resumed.reserve(Action::CreateInstance).is_err());
+    assert!(resumed.reserve(Action::CheckSetup).is_ok());
+    assert!(matches!(resumed.snapshot().unwrap().setup, Some(SetupState::Checking)));
+}

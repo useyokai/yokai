@@ -2,11 +2,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use yokai_desktop_contract::{SaveDraftRequest, SubmitRequest, MAX_TEXT_BYTES};
 
-pub const COMMANDS: &[&str] = &["view_snapshot", "connect", "submit", "reconcile", "save_draft"];
+pub const COMMANDS: &[&str] = &["view_snapshot", "connect", "submit", "reconcile", "save_draft", "create_instance", "check_setup"];
 pub const DOCUMENT: &str = "https://tauri.localhost/";
 
 #[derive(Clone, Debug)]
-pub enum Action { Snapshot, Connect, Submit(String), Reconcile, SaveDraft(String), Shutdown }
+pub enum Action { Snapshot, Connect, Submit(String), Reconcile, SaveDraft(String), CreateInstance, CheckSetup, Shutdown }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,10 +25,16 @@ pub fn caller_allowed(label: &str, document: &str) -> bool { label == "main" && 
 pub fn parse(command: &str, body: &Value) -> Result<Action, String> {
     let object = body.as_object().ok_or("Expected an object envelope.")?;
     match command {
-        "view_snapshot" | "connect" | "reconcile" => {
+        "view_snapshot" | "connect" | "reconcile" | "create_instance" | "check_setup" => {
             if !object.is_empty() { return Err("Unexpected command arguments.".into()); }
             let _: Empty = serde_json::from_value(body.clone()).map_err(|_| "Invalid empty envelope.")?;
-            Ok(match command { "view_snapshot" => Action::Snapshot, "connect" => Action::Connect, _ => Action::Reconcile })
+            Ok(match command {
+                "view_snapshot" => Action::Snapshot,
+                "connect" => Action::Connect,
+                "create_instance" => Action::CreateInstance,
+                "check_setup" => Action::CheckSetup,
+                _ => Action::Reconcile,
+            })
         }
         "submit" | "save_draft" => {
             let inner = object.get("request").and_then(Value::as_object).ok_or("Missing typed request.")?;
@@ -74,3 +80,21 @@ pub async fn reconcile(request: tauri::ipc::Request<'_>, window: tauri::WebviewW
 #[cfg(windows)]
 #[tauri::command]
 pub async fn save_draft(request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow, bridge: tauri::State<'_, crate::connection::Bridge>) -> Result<yokai_desktop_contract::ViewSnapshot, String> { invoke("save_draft", request, window, bridge).await }
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn create_instance(
+    request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow,
+    bridge: tauri::State<'_, crate::connection::Bridge>,
+) -> Result<yokai_desktop_contract::ViewSnapshot, String> {
+    invoke("create_instance", request, window, bridge).await
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn check_setup(
+    request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow,
+    bridge: tauri::State<'_, crate::connection::Bridge>,
+) -> Result<yokai_desktop_contract::ViewSnapshot, String> {
+    invoke("check_setup", request, window, bridge).await
+}

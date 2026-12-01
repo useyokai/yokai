@@ -6,7 +6,7 @@ use std::path::Path;
 use ts_rs::{Config, TS};
 use yokai_desktop_contract::{
     Availability, CommittedTurn, ConnectionState, ConversationView, FailureKind, IntentPhase,
-    MAX_TEXT_BYTES, PendingIntent, SaveDraftRequest, SubmitRequest, ViewFailure, ViewSnapshot,
+    MAX_TEXT_BYTES, PendingIntent, SaveDraftRequest, SetupState, SubmitRequest, ViewFailure, ViewSnapshot,
     WriteCertainty,
 };
 
@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         PendingIntent::decl(&config),
         CommittedTurn::decl(&config),
         ConversationView::decl(&config),
+        SetupState::decl(&config),
         ViewSnapshot::decl(&config),
         SubmitRequest::decl(&config),
         SaveDraftRequest::decl(&config),

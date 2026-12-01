@@ -46,6 +46,7 @@ pub struct BridgeState {
     pub fatal: bool,
     pub native_ready: bool,
     pub has_runtime: bool,
+    pub(crate) auto_connect: bool,
     pub connected: bool,
     pub generation: u64,
     pub revision: u64,
@@ -56,9 +57,10 @@ pub struct BridgeState {
 
 impl BridgeState {
     pub fn new(has_runtime: bool, draft: String, pending: Option<PendingIntent>) -> Self {
-        Self { view: ViewSnapshot { generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
-            availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false }
+        Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
+            availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
+                create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -69,7 +71,7 @@ impl BridgeState {
             return Ok(false);
         }
         self.native_ready = true;
-        if self.view.conversation.is_some() && self.availability().connect {
+        if (self.auto_connect || self.view.conversation.is_some()) && self.availability().connect {
             self.reserve(Action::Connect)?;
             return Ok(true);
         }
@@ -86,12 +88,15 @@ impl BridgeState {
     pub fn matches(&self, t: Ticket) -> bool { !self.closing && !self.fatal && t.generation == self.generation && t.revision == self.revision }
 
     pub fn availability(&self) -> Availability {
-        let idle = self.native_ready && self.has_runtime && !self.busy && self.response.is_none() && !self.closing && !self.fatal && !self.quit_pending;
+        let idle = self.native_ready && !self.busy && self.response.is_none() && !self.closing && !self.fatal && !self.quit_pending;
+        let runtime_idle = idle && self.has_runtime;
         Availability {
-            connect: idle && !self.connected,
-            submit: idle && self.connected && self.view.pending.is_none() && self.view.failure.is_none() && self.view.conversation.as_ref().is_none_or(|c| c.at_history_end),
-            reconcile: idle && self.connected && self.view.conversation.is_some(),
-            save_draft: idle,
+            create_instance: idle && self.view.setup == Some(SetupState::Ready),
+            check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
+            connect: runtime_idle && !self.connected,
+            submit: runtime_idle && self.connected && self.view.pending.is_none() && self.view.failure.is_none() && self.view.conversation.as_ref().is_none_or(|c| c.at_history_end),
+            reconcile: runtime_idle && self.connected && self.view.conversation.is_some(),
+            save_draft: runtime_idle,
         }
     }
 
@@ -106,15 +111,20 @@ impl BridgeState {
         let eligible = match &action {
             Action::Connect => allowed.connect, Action::Submit(_) => allowed.submit,
             Action::Reconcile => allowed.reconcile, Action::SaveDraft(_) => allowed.save_draft,
+            Action::CreateInstance => allowed.create_instance,
+            Action::CheckSetup => allowed.check_setup,
             Action::Shutdown => self.connected && self.can_shutdown(),
             Action::Snapshot => false,
         };
         if !eligible || self.queued.is_some() { return Err("Action is not currently available.".into()); }
-        if matches!(action, Action::Connect | Action::Shutdown) {
+        if matches!(action, Action::Connect | Action::Shutdown | Action::CreateInstance | Action::CheckSetup) {
             self.generation = self.generation.checked_add(1).ok_or("Generation exhausted.")?;
         }
-        if matches!(action, Action::Connect) {
-            self.view.connection = ConnectionState::Connecting;
+        match action {
+            Action::Connect => self.view.connection = ConnectionState::Connecting,
+            Action::CreateInstance => self.view.setup = Some(SetupState::Creating),
+            Action::CheckSetup => self.view.setup = Some(SetupState::Checking),
+            _ => (),
         }
         self.busy = true; self.queued = Some(action); self.bump()
     }
@@ -130,7 +140,7 @@ impl BridgeState {
             return Ok(false);
         }
         let already_stopped = matches!(self.view.connection, ConnectionState::RuntimeStopped);
-        if already_stopped && self.can_shutdown() {
+        if (already_stopped || self.view.setup == Some(SetupState::Ready)) && self.can_shutdown() {
             self.quit_pending = true;
             return Ok(false);
         }
@@ -140,8 +150,12 @@ impl BridgeState {
     }
 
     pub fn begin_window_close(&mut self, confirmed_quit_only: bool) -> bool {
+        if self.busy && self.view.setup.is_some() {
+            return false;
+        }
         let confirmed_quit = self.quit_pending && !self.busy
-            && matches!(self.view.connection, ConnectionState::RuntimeStopped);
+            && (matches!(self.view.connection, ConnectionState::RuntimeStopped)
+                || self.view.setup == Some(SetupState::Ready));
         // A concurrent window close must let an admitted shutdown settle.
         if self.closing || ((self.quit_pending || confirmed_quit_only) && !confirmed_quit) {
             return false;

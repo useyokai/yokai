@@ -64,6 +64,8 @@ pub struct ViewFailure {
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct Availability {
+    pub create_instance: bool,
+    pub check_setup: bool,
     pub connect: bool,
     pub submit: bool,
     pub reconcile: bool,
@@ -107,6 +109,8 @@ pub struct ConversationView {
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct ViewSnapshot {
+    #[serde(default)]
+    pub setup: Option<SetupState>,
     pub generation: String,
     pub epoch: Option<String>,
     pub revision: String,
@@ -116,6 +120,17 @@ pub struct ViewSnapshot {
     pub conversation: Option<ConversationView>,
     pub pending: Option<PendingIntent>,
     pub failure: Option<ViewFailure>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SetupState {
+    Ready,
+    Creating,
+    Interrupted,
+    Checking,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize)]

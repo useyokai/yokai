@@ -2,8 +2,8 @@ use serde_json::json;
 use yokai_desktop::commands::{parse, Action};
 
 #[test]
-fn exact_five_envelopes() {
-    for command in ["view_snapshot", "connect", "reconcile"] {
+fn exact_command_envelopes() {
+    for command in ["view_snapshot", "connect", "reconcile", "create_instance", "check_setup"] {
         assert!(parse(command, &json!({})).is_ok());
         assert!(parse(command, &json!({"extra": true})).is_err());
     }
@@ -25,7 +25,7 @@ fn rejects_outer_inner_unknown_fields_and_utf8_overflow() {
 fn native_snapshot_uses_the_existing_contract_names_and_bounds() {
     use yokai_desktop::{commands::COMMANDS,projection::BridgeState};
     use yokai_desktop_contract::{ViewSnapshot,FailureKind,WriteCertainty};
-    assert_eq!(COMMANDS,&["view_snapshot","connect","submit","reconcile","save_draft"]);
+    assert_eq!(COMMANDS,&["view_snapshot","connect","submit","reconcile","save_draft","create_instance","check_setup"]);
     let mut state=BridgeState::new(true,String::new(),None);
     state.fail(FailureKind::Transport,WriteCertainty::Unknown,false);
     let wire=serde_json::to_value(state.snapshot().unwrap()).unwrap();
