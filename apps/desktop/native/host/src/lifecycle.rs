@@ -418,10 +418,23 @@ impl Life {
             return Ok(());
         }
         let window = self.window.as_ref().ok_or("Missing desktop window.")?;
+        let was_hidden = !window.is_visible().map_err(|error| error.to_string())?;
+        let opening = if was_hidden && !self.failed {
+            Some(self.app.state::<Bridge>().request_tray_refresh()?)
+        } else {
+            None
+        };
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
-        if self.log_bytes < 7 * 1024 * 1024 {
-            self.record(serde_json::json!({"event":"tray_opened","elapsed_seconds":self.started.elapsed().as_secs_f64()}))?;
+        if let Some(view) = opening
+            && self.log_bytes < 7 * 1024 * 1024
+        {
+            self.record(serde_json::json!({
+                "event": "tray_opened",
+                "elapsed_seconds": self.started.elapsed().as_secs_f64(),
+                "connection": view.connection,
+                "send_available": view.availability.submit,
+            }))?;
         }
         Ok(())
     }

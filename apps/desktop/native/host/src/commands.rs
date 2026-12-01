@@ -6,7 +6,7 @@ pub const COMMANDS: &[&str] = &["view_snapshot", "connect", "submit", "reconcile
 pub const DOCUMENT: &str = "https://tauri.localhost/";
 
 #[derive(Clone, Debug)]
-pub enum Action { Snapshot, Connect, Submit(String), Reconcile, SaveDraft(String), CreateInstance, CheckSetup, Shutdown }
+pub enum Action { Snapshot, Connect, TrayRefresh, Submit(String), Reconcile, SaveDraft(String), CreateInstance, CheckSetup, Shutdown }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

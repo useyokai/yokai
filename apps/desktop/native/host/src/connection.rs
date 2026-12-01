@@ -92,6 +92,7 @@ impl Bridge {
             let Some(response)=state.response.as_mut() else { return std::task::Poll::Ready(Err("Command reply unavailable.".into())); };
             if let Some(value)=response.ready.take() {
                 state.response=None;
+                self.shared.1.notify_one();
                 std::task::Poll::Ready(value)
             } else {
                 response.waker=Some(cx.waker().clone());
@@ -106,6 +107,15 @@ impl Bridge {
         }
         Ok(())
     }
+    pub(crate) fn request_tray_refresh(&self) -> Result<ViewSnapshot, String> {
+        let mut state = self.shared.0.lock().map_err(|_| "Desktop state unavailable.")?;
+        if state.request_tray_refresh() {
+            self.shared.1.notify_one();
+        }
+        // Capture the reopening gate before the worker can clear it.
+        state.snapshot()
+    }
+
     pub fn request_close(&self) {
         if let Ok(mut state) = self.shared.0.lock() { state.close(); }
         self.shared.1.notify_all();
@@ -160,6 +170,7 @@ struct Worker {
 enum ConnectPurpose<'a> {
     RestoreConversation,
     Restart(&'a Endpoint),
+    TrayRefresh(&'a Endpoint),
     FirstRun(&'a Endpoint),
     Shutdown,
 }
@@ -298,7 +309,8 @@ impl Worker {
                 crate::intent::ordinary(&endpoint_path, false).map_err(|_| Failure::transport())?;
                 yokai_ipc::read_control(&endpoint_path).map_err(|_| Failure::transport())?
             }
-            ConnectPurpose::FirstRun(expected) | ConnectPurpose::Restart(expected) => expected.clone(),
+            ConnectPurpose::FirstRun(expected) | ConnectPurpose::Restart(expected)
+                | ConnectPurpose::TrayRefresh(expected) => expected.clone(),
             // An explicit shutdown may refresh the same authenticated runtime only.
             ConnectPurpose::Shutdown => self.authenticated_endpoint.clone().ok_or_else(Failure::transport)?,
         };
@@ -318,7 +330,7 @@ impl Worker {
         }
         self.facts.lock().map_err(|_| Failure::transport())?
             .authentication.status_confirmed(auth).map_err(|_| Failure::transport())?;
-        if matches!(purpose, ConnectPurpose::RestoreConversation | ConnectPurpose::Restart(_)) {
+        if matches!(purpose, ConnectPurpose::RestoreConversation | ConnectPurpose::Restart(_) | ConnectPurpose::TrayRefresh(_)) {
             self.publish(ticket, |state| {
                 state.connected = true;
                 state.view.connection = ConnectionState::Connected;
@@ -333,6 +345,28 @@ impl Worker {
         }
         Ok(())
     }
+    fn restore_from_tray(&mut self, ticket: &mut Ticket) -> Result<(), Failure> {
+        let Some(endpoint) = self.authenticated_endpoint.clone() else {
+            return self.connect(ticket, ConnectPurpose::RestoreConversation);
+        };
+        if self.remote.is_some() {
+            match self.exchange(Request::Status) {
+                Ok(Reply::Status { lifecycle, store }) if lifecycle == "running" && store == "running" => {
+                    return self.publish(ticket, |state| {
+                        state.connected = true;
+                        state.view.connection = ConnectionState::Connected;
+                    });
+                }
+                Err(failure) if failure.can_refresh_shutdown_session() => self.open()?,
+                Err(failure) => return Err(failure),
+                Ok(_) => return Err(Failure::transport()),
+            }
+        }
+        // A read-only Status can expire. Reauthenticate the exact previously verified peer.
+        self.remote = None;
+        self.connect(ticket, ConnectPurpose::TrayRefresh(&endpoint))
+    }
+
     fn finish_setup(&mut self, create: bool, ticket: &mut Ticket) -> Result<(), Failure> {
         self.open()?;
         let setup = self.setup.clone().ok_or_else(Failure::persistence)?;
@@ -568,7 +602,7 @@ impl Worker {
         loop {
             let next={
                 let Ok(mut state)=self.shared.0.lock() else { return; };
-                if state.queued.is_none() && !state.closing && !state.fatal {
+                if state.queued.is_none() && !state.closing && !state.fatal && !state.tray_refresh_ready() {
                     state = if self.supervisor.is_some() {
                         match self.shared.1.wait_timeout(state, Duration::from_millis(250)) {
                             Ok((state, _)) => state,
@@ -579,6 +613,10 @@ impl Worker {
                     };
                 }
                 if state.closing || state.fatal { return; }
+                if state.tray_refresh_ready() && state.reserve(Action::TrayRefresh).is_err() {
+                    state.fail(FailureKind::Transport, WriteCertainty::Unknown, true);
+                    return;
+                }
                 let ticket=Ticket { generation:state.generation,revision:state.revision };
                 state.queued.take().map(|a|(a,ticket))
             };
@@ -598,6 +636,7 @@ impl Worker {
                     Some(previous) => self.restart(&previous, &mut ticket),
                     None => self.connect(&mut ticket, ConnectPurpose::RestoreConversation),
                 },
+                Action::TrayRefresh => self.restore_from_tray(&mut ticket),
                 Action::Reconcile=>self.reconcile(&mut ticket),
                 Action::Submit(text)=>self.submit(text,&mut ticket),
                 Action::SaveDraft(text)=>{

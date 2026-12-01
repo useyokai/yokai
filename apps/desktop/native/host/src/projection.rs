@@ -54,6 +54,7 @@ pub struct BridgeState {
     pub io_inflight: bool,
     quit_pending: bool,
     pub(crate) restart_waiting: bool,
+    tray_refresh_pending: bool,
 }
 
 impl BridgeState {
@@ -61,7 +62,7 @@ impl BridgeState {
         Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
             availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
                 create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, restart_waiting: false }
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, restart_waiting: false, tray_refresh_pending: false }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -93,9 +94,24 @@ impl BridgeState {
             && !self.fatal && !self.quit_pending
     }
 
+    pub(crate) fn request_tray_refresh(&mut self) -> bool {
+        if !self.native_ready || !self.has_runtime || self.closing || self.fatal || self.quit_pending
+            || self.restart_waiting || matches!(self.view.connection, ConnectionState::RuntimeStopped)
+        {
+            return false;
+        }
+        // A current command keeps its ticket. Block new Send reservations immediately.
+        self.tray_refresh_pending = true;
+        true
+    }
+
+    pub(crate) fn tray_refresh_ready(&self) -> bool {
+        self.tray_refresh_pending && self.idle() && !self.io_inflight && self.queued.is_none()
+    }
+
     pub fn availability(&self) -> Availability {
         let idle = self.idle();
-        let runtime_idle = idle && self.has_runtime && !self.restart_waiting;
+        let runtime_idle = idle && self.has_runtime && !self.restart_waiting && !self.tray_refresh_pending;
         Availability {
             create_instance: idle && self.view.setup == Some(SetupState::Ready),
             check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
@@ -107,7 +123,11 @@ impl BridgeState {
     }
 
     pub fn snapshot(&self) -> Result<ViewSnapshot, String> {
-        let mut view = self.view.clone(); view.availability = self.availability();
+        let mut view = self.view.clone();
+        view.availability = self.availability();
+        if self.tray_refresh_pending {
+            view.connection = ConnectionState::Connecting;
+        }
         yokai_ipc::encode(&view, VIEW_MAX).map_err(|_| "View exceeds 64 KiB.")?;
         Ok(view)
     }
@@ -116,6 +136,7 @@ impl BridgeState {
         let allowed = self.availability();
         let eligible = match &action {
             Action::Connect => allowed.connect, Action::Submit(_) => allowed.submit,
+            Action::TrayRefresh => self.tray_refresh_ready(),
             Action::Reconcile => allowed.reconcile, Action::SaveDraft(_) => allowed.save_draft,
             Action::CreateInstance => allowed.create_instance,
             Action::CheckSetup => allowed.check_setup,
@@ -123,11 +144,15 @@ impl BridgeState {
             Action::Snapshot => false,
         };
         if !eligible || self.queued.is_some() { return Err("Action is not currently available.".into()); }
-        if matches!(action, Action::Connect | Action::Shutdown | Action::CreateInstance | Action::CheckSetup) {
+        if matches!(action, Action::Connect | Action::TrayRefresh | Action::Shutdown | Action::CreateInstance | Action::CheckSetup) {
             self.generation = self.generation.checked_add(1).ok_or("Generation exhausted.")?;
         }
         match action {
             Action::Connect => self.view.connection = ConnectionState::Connecting,
+            Action::TrayRefresh => {
+                self.tray_refresh_pending = false;
+                self.view.connection = ConnectionState::Connecting;
+            }
             Action::CreateInstance => self.view.setup = Some(SetupState::Creating),
             Action::CheckSetup => self.view.setup = Some(SetupState::Checking),
             _ => (),
@@ -172,6 +197,7 @@ impl BridgeState {
 
     pub fn confirm_runtime_stopped(&mut self) {
         self.restart_waiting = false;
+        self.tray_refresh_pending = false;
         self.connected = false;
         self.view.connection = ConnectionState::RuntimeStopped;
         self.view.failure = None;
@@ -192,6 +218,7 @@ impl BridgeState {
     }
     pub fn close(&mut self) {
         self.quit_pending = false;
+        self.tray_refresh_pending = false;
         self.closing = true; self.queued = None; let _ = self.bump();
         if let Some(waker)=self.response_ready(Err("Desktop is closing; preserve original intent.".into())) { waker.wake(); }
     }
@@ -201,6 +228,7 @@ impl BridgeState {
             || self.view.failure.as_ref().is_some_and(|f|matches!(f.write_certainty,WriteCertainty::DurablyAccepted)) {
             WriteCertainty::DurablyAccepted
         } else { certainty };
+        if fatal { self.tray_refresh_pending = false; }
         self.fatal |= fatal; self.connected = false;
         self.view.connection = ConnectionState::Blocked;
         self.view.failure = Some(ViewFailure { kind, write_certainty: certainty });
@@ -274,5 +302,47 @@ impl Replay {
         self.view.history_cursor = Some(after.to_string()); self.view.at_history_end = !has_more;
         if has_more && self.pages == 8 { return Err("Replay pagination unfinished at bound.".into()); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tray_refresh_tests {
+    use super::*;
+
+    fn connected() -> BridgeState {
+        let mut state = BridgeState::new(true, String::new(), None);
+        state.mark_native_ready().unwrap();
+        state.connected = true;
+        state.view.connection = ConnectionState::Connected;
+        state.view.epoch = Some("1".into());
+        state
+    }
+
+    #[test]
+    fn tray_reopen_blocks_send_before_connection_check() {
+        let mut state = connected();
+        assert!(state.snapshot().unwrap().availability.submit);
+
+        state.request_tray_refresh();
+
+        let view = state.snapshot().unwrap();
+        assert!(matches!(view.connection, ConnectionState::Connecting));
+        assert!(!view.availability.submit);
+        assert!(state.reserve(Action::Submit("new turn".into())).is_err());
+        state.reserve(Action::TrayRefresh).unwrap();
+        assert!(!state.snapshot().unwrap().availability.submit);
+    }
+
+    #[test]
+    fn tray_reopen_does_not_invalidate_an_in_flight_action() {
+        let mut state = connected();
+        let ticket = state.reserve(Action::SaveDraft("local draft".into())).unwrap();
+
+        state.request_tray_refresh();
+
+        assert!(state.matches(ticket));
+        state.queued.take();
+        state.busy = false;
+        assert!(!state.snapshot().unwrap().availability.submit);
     }
 }
