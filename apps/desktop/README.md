@@ -54,6 +54,24 @@ same enrolled Instance and directories for both launches. The desktop guards
 the client directory, reads and writes its restoration record there, and creates
 a separate diagnostics file for each launch.
 
+## Renderer checks
+
+Run these from `apps/desktop` after installing the locked npm dependencies.
+
+```powershell
+npm.cmd run format
+npm.cmd run format:check
+npm.cmd run lint
+```
+
+Biome formats hand-written Svelte, TypeScript, and CSS under `src`. Use
+`format` to write changes and `format:check` to check formatting in place.
+The native contract generator owns `src/generated`. The lint command reports
+advisory findings and can exit with errors while the baseline is under review.
+
+After generating the typed contract using the build steps below, run
+`npm.cmd run check` for Svelte and TypeScript diagnostics.
+
 ## Build
 
 Use the [pinned Windows toolchain and offline prerequisites](../../CONTRIBUTING.md).

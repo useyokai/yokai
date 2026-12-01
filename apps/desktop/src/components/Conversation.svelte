@@ -1,16 +1,16 @@
 <script lang="ts">
-  import type { ViewSnapshot } from '../generated/desktop-contract';
-  import { pendingLabel } from '../view';
-  import Avatar from './Avatar.svelte';
-  import Bubble from './Bubble.svelte';
-  import CopyMessage from './CopyMessage.svelte';
-  import Marker from './Marker.svelte';
-  import Message from './Message.svelte';
-  import MessageScroller from './MessageScroller.svelte';
+import type { ViewSnapshot } from '../generated/desktop-contract';
+import { pendingLabel } from '../view';
+import Avatar from './Avatar.svelte';
+import Bubble from './Bubble.svelte';
+import CopyMessage from './CopyMessage.svelte';
+import Marker from './Marker.svelte';
+import Message from './Message.svelte';
+import MessageScroller from './MessageScroller.svelte';
 
-  let { snapshot }: { snapshot: ViewSnapshot | null } = $props();
-  const conversation = $derived(snapshot?.conversation);
-  const pending = $derived(snapshot?.pending);
+let { snapshot }: { snapshot: ViewSnapshot | null } = $props();
+const conversation = $derived(snapshot?.conversation);
+const pending = $derived(snapshot?.pending);
 </script>
 
 {#snippet avatar()}
@@ -22,25 +22,35 @@
 <MessageScroller labelledBy="conversation-title">
   <div class="chat-column transcript">
     {#if conversation && !conversation.at_history_end}
-      <Marker variant="separator">This view shows part of the conversation history.</Marker>
+      <Marker variant="separator"
+        >This view shows part of the conversation history.</Marker
+      >
     {/if}
     {#each conversation?.committed ?? [] as turn (turn.message_id)}
       <div class="turn" role="group" aria-label="Committed exchange">
         <Message align="end" speaker="You">
           <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
-          {#snippet footer()}<CopyMessage text={turn.prompt} />{/snippet}
+          {#snippet footer()}
+            <CopyMessage text={turn.prompt} />
+          {/snippet}
         </Message>
         <Message speaker="Yokai" {avatar}>
           <p class="message-text reply-text">{turn.reply}</p>
-          {#snippet footer()}<CopyMessage text={turn.reply} />{/snippet}
+          {#snippet footer()}
+            <CopyMessage text={turn.reply} />
+          {/snippet}
         </Message>
       </div>
     {/each}
     {#if pending}
       <div class="turn" role="group" aria-label="Original pending exchange">
         <Message align="end" speaker="You">
-          <Bubble variant="outline"><p class="message-text">{pending.prompt}</p></Bubble>
-          {#snippet footer()}<span class="pending-phase">{pendingLabel[pending.phase]}</span>{/snippet}
+          <Bubble variant="outline"
+            ><p class="message-text">{pending.prompt}</p></Bubble
+          >
+          {#snippet footer()}
+            <span class="pending-phase">{pendingLabel[pending.phase]}</span>
+          {/snippet}
         </Message>
         {#if pending.provisional_reply !== null}
           <Message speaker="Yokai" {avatar}>
@@ -60,21 +70,41 @@
 </MessageScroller>
 
 <style>
-  .transcript, .turn { display: grid; gap: 1.1rem; }
-  .transcript { padding-block: 1.05rem 1.4rem; }
-  .message-text { white-space: pre-wrap; }
-  .reply-text { line-height: 1.55; }
-  .pending-phase { color: var(--yokai-accent-amber); }
-  .provisional-reply {
-    border-inline-start: var(--yokai-stroke-thin) solid var(--yokai-line);
-    padding-inline-start: .75rem;
-  }
-  .provisional-label {
-    margin-block-end: .25rem;
-    color: var(--yokai-accent-amber);
-    font-size: var(--text-yokai-xs);
-  }
-  .avatar-mark { width: 1.15rem; }
-  .empty { margin-block-start: 2rem; }
-  .empty h2 { font: italic 900 var(--text-yokai-xl)/var(--text-yokai-xl--line-height) var(--font-yokai); }
+.transcript,
+.turn {
+  display: grid;
+  gap: 1.1rem;
+}
+.transcript {
+  padding-block: 1.05rem 1.4rem;
+}
+.message-text {
+  white-space: pre-wrap;
+}
+.reply-text {
+  line-height: 1.55;
+}
+.pending-phase {
+  color: var(--yokai-accent-amber);
+}
+.provisional-reply {
+  border-inline-start: var(--yokai-stroke-thin) solid var(--yokai-line);
+  padding-inline-start: 0.75rem;
+}
+.provisional-label {
+  margin-block-end: 0.25rem;
+  color: var(--yokai-accent-amber);
+  font-size: var(--text-yokai-xs);
+}
+.avatar-mark {
+  width: 1.15rem;
+}
+.empty {
+  margin-block-start: 2rem;
+}
+.empty h2 {
+  font:
+    italic 900 var(--text-yokai-xl) / var(--text-yokai-xl--line-height)
+    var(--font-yokai);
+}
 </style>

@@ -1,4 +1,9 @@
-import type { FailureKind, IntentPhase, ViewSnapshot, WriteCertainty } from './generated/desktop-contract';
+import type {
+  FailureKind,
+  IntentPhase,
+  ViewSnapshot,
+  WriteCertainty,
+} from './generated/desktop-contract';
 
 export const pendingLabel: Record<IntentPhase, string> = {
   creating_conversation: 'Starting conversation',

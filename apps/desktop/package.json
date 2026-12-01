@@ -5,6 +5,7 @@
     "@tauri-apps/api": "2.12.4"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.9",
     "@sveltejs/vite-plugin-svelte": "7.3.1",
     "@tailwindcss/vite": "4.3.5",
     "svelte": "5.57.3",
@@ -15,6 +16,12 @@
   },
   "name": "yokai-desktop",
   "private": true,
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "format": "biome format --write src",
+    "format:check": "biome format src",
+    "lint": "biome lint src"
+  },
   "type": "module",
   "version": "0.1.0"
 }

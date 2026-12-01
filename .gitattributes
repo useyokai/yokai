@@ -1,2 +1,7 @@
 # Migration history hashes the exact SQL bytes embedded at compile time.
 crates/yokai-store/migrations/*.sql text eol=lf
+
+# Match Biome's line endings in clean checkouts on every platform.
+apps/desktop/src/**/*.css text eol=lf
+apps/desktop/src/**/*.svelte text eol=lf
+apps/desktop/src/**/*.ts text eol=lf
