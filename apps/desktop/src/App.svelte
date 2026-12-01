@@ -133,7 +133,10 @@
 </script>
 
 <main class="desktop" aria-label={snapshot?.setup ? "Yokai first run" : "Yokai conversation"}>
-  <header class="titlebar"><h1>Yokai</h1></header>
+  <header class="titlebar">
+    <span class="yokai-mark" aria-hidden="true"></span>
+    <h1>Yokai</h1>
+  </header>
   {#if snapshot?.setup}
     <FirstRun
       state={snapshot.setup}
@@ -144,26 +147,45 @@
       oncheck={() => void act('checkSetup')}
     />
   {:else}
-    <Conversation {snapshot} />
-    <div class="input-dock">
-      <ConnectionStatus
-        {snapshot}
-        {nativeAvailable}
-        {degraded}
-        {actionBusy}
-        onconnect={() => void act('connect')}
-        onreconcile={() => void act('reconcile')}
-      />
-      <Composer
-        {draft}
-        {bytes}
-        {canSubmit}
-        {canSave}
-        {feedback}
-        onedit={edit}
-        onsubmit={() => void act('submit')}
-        onsave={() => void act('saveDraft')}
-      />
+    <div class="chat-pane">
+      <h2 class="conversation-title" id="conversation-title">Conversation</h2>
+      <Conversation {snapshot} />
+      <div class="input-dock">
+        <div class="chat-column">
+          <ConnectionStatus
+            {snapshot}
+            {nativeAvailable}
+            {degraded}
+            {actionBusy}
+            onconnect={() => void act('connect')}
+            onreconcile={() => void act('reconcile')}
+          />
+          <Composer
+            {draft}
+            {bytes}
+            {canSubmit}
+            {canSave}
+            {feedback}
+            onedit={edit}
+            onsubmit={() => void act('submit')}
+            onsave={() => void act('saveDraft')}
+          />
+        </div>
+      </div>
     </div>
   {/if}
 </main>
+
+<style>
+  .conversation-title {
+    padding: .75rem 1.25rem .2rem;
+    font: italic 900 var(--text-yokai-lg)/var(--text-yokai-lg--line-height) var(--font-yokai);
+  }
+
+  @media (max-width: 34rem) {
+    .conversation-title { padding-inline: .8rem; }
+  }
+  @media (max-height: 34rem) {
+    .conversation-title { padding-top: .35rem; }
+  }
+</style>

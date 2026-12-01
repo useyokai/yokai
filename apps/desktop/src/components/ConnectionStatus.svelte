@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { ConnectionState, ViewSnapshot } from '../generated/desktop-contract';
   import { failureText, pendingLabel } from '../view';
+  import Badge from './Badge.svelte';
+  import Button from './Button.svelte';
 
   let { snapshot, nativeAvailable, degraded, actionBusy, onconnect, onreconcile }: {
     snapshot: ViewSnapshot | null;
@@ -25,22 +27,41 @@
       : snapshot ? labels[snapshot.connection] : 'Waiting for host status'
   );
   const failure = $derived(failureText(snapshot));
+  const tone = $derived(
+    degraded || snapshot?.connection === 'blocked' || snapshot?.connection === 'disconnected'
+      ? 'attention' : snapshot?.connection === 'connected' ? 'ready' : 'neutral'
+  );
 </script>
 
 <section class="connection" aria-label="Connection">
   <div role="status" aria-live="polite" aria-atomic="true">
-    <span class="connection-label">{status}</span>
-    {#if phase}<span class="quiet"> · {pendingLabel[phase]}</span>{/if}
+    <div class="status-line">
+      <Badge {tone}>{status}</Badge>
+      {#if phase}<span class="quiet">{pendingLabel[phase]}</span>{/if}
+    </div>
     {#if failure}<p class="quiet">{failure}</p>{/if}
   </div>
   <div class="actions">
     {#if snapshot?.availability.connect && !degraded}
-      <button type="button" disabled={actionBusy} onclick={onconnect}>
+      <Button disabled={actionBusy} onclick={onconnect}>
         {snapshot.epoch ? 'Reconnect' : 'Connect'}
-      </button>
+      </Button>
     {/if}
     {#if snapshot?.availability.reconcile && !degraded}
-      <button type="button" disabled={actionBusy} onclick={onreconcile}>Check original message</button>
+      <Button disabled={actionBusy} onclick={onreconcile}>Check original message</Button>
     {/if}
   </div>
 </section>
+
+<style>
+  .connection, .status-line, .actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .4rem .85rem;
+  }
+  .connection { justify-content: space-between; min-height: 2.75rem; margin-bottom: .45rem; }
+  .connection > div { min-width: 0; }
+  .connection p { margin-block-start: .35rem; }
+  .actions:empty { display: none; }
+</style>
