@@ -23,6 +23,8 @@ let draft = $state('');
 let actionBusy = $state(false);
 let nativeAvailable = $state(false);
 let degraded = $state(false);
+let visibleSnapshot = $state(false);
+let visibilityGeneration = 0;
 let feedback = $state('');
 const encoder = new TextEncoder();
 let draftEdited = false;
@@ -35,6 +37,7 @@ let bytes = $derived(encoder.encode(draft).length);
 let canSubmit = $derived(
   nativeAvailable &&
     !degraded &&
+    visibleSnapshot &&
     snapshot?.availability.submit === true &&
     !actionBusy &&
     bytes <= MAX_TEXT_BYTES &&
@@ -62,11 +65,15 @@ function edit(text: string) {
 }
 
 async function readSnapshot() {
+  const generation = visibilityGeneration;
   try {
     const next = await desktop.snapshot();
-    if (mounted) apply(next);
+    if (mounted && !document.hidden && generation === visibilityGeneration) {
+      apply(next);
+      visibleSnapshot = true;
+    }
   } catch {
-    if (mounted) degraded = true;
+    if (mounted && generation === visibilityGeneration) degraded = true;
   } finally {
     poll = null;
   }
@@ -87,16 +94,23 @@ function pollVisible() {
   }
 }
 
+function visibilityChanged() {
+  visibilityGeneration += 1;
+  visibleSnapshot = false;
+  lastPoll = -Infinity;
+  pollVisible();
+}
+
 onMount(() => {
   mounted = true;
   nativeAvailable = hasNativeHost();
   const timer = window.setInterval(pollVisible, 125);
-  document.addEventListener('visibilitychange', pollVisible);
+  document.addEventListener('visibilitychange', visibilityChanged);
   pollVisible();
   return () => {
     mounted = false;
     window.clearInterval(timer);
-    document.removeEventListener('visibilitychange', pollVisible);
+    document.removeEventListener('visibilitychange', visibilityChanged);
   };
 });
 
@@ -127,6 +141,8 @@ async function act(action: Action) {
       case 'submit':
         if (
           !allowed?.submit ||
+          !visibleSnapshot ||
+          document.hidden ||
           !text.trim() ||
           encoder.encode(text).length > MAX_TEXT_BYTES
         )

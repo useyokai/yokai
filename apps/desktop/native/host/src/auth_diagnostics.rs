@@ -26,6 +26,9 @@ pub struct AuthRecord {
 #[derive(Clone, Default, Serialize)]
 pub struct AuthJournal {
     records: Vec<AuthRecord>,
+    // Preserve the initial history and keep only the latest later attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_after_limit: Option<AuthRecord>,
     faulted: bool,
 }
 
@@ -33,30 +36,42 @@ impl AuthJournal {
     pub fn records(&self) -> &[AuthRecord] { &self.records }
     pub fn faulted(&self) -> bool { self.faulted }
 
+    fn latest(&self) -> Option<&AuthRecord> {
+        self.latest_after_limit.as_ref().or_else(|| self.records.last())
+    }
+
     fn refuse<T>(&mut self) -> Result<T, &'static str> {
         self.faulted = true;
         Err("Authentication evidence sequence refused.")
     }
 
     pub fn begin(&mut self, generation: u64) -> Result<AuthTicket, &'static str> {
-        if self.faulted || generation == 0 || self.records.len() >= MAX_AUTH_ATTEMPTS
-            || self.records.last().is_some_and(|r| r.outcome == AuthOutcome::Started
+        let previous = self.latest();
+        if self.faulted || generation == 0
+            || previous.is_some_and(|r| r.outcome == AuthOutcome::Started
                 || r.retained_io || generation <= r.generation) {
             return self.refuse();
         }
-        // The fixed history cap makes this count monotonic without wrapping.
-        let sequence = self.records.len() as u64 + 1;
-        self.records.push(AuthRecord { sequence, generation, outcome: AuthOutcome::Started,
-            remote_entered: false, remote_succeeded: false, running_status_confirmed: false, failure: None, retained_io: false });
+        let Some(sequence) = previous.map_or(0, |r| r.sequence).checked_add(1) else {
+            return self.refuse();
+        };
+        let record = AuthRecord { sequence, generation, outcome: AuthOutcome::Started,
+            remote_entered: false, remote_succeeded: false, running_status_confirmed: false, failure: None, retained_io: false };
+        if self.records.len() < MAX_AUTH_ATTEMPTS {
+            self.records.push(record);
+        } else {
+            self.latest_after_limit = Some(record);
+        }
         Ok(AuthTicket { sequence, generation })
     }
 
     fn pending(&mut self, ticket: AuthTicket) -> Result<&mut AuthRecord, &'static str> {
-        if self.faulted || !self.records.last().is_some_and(|r| r.sequence == ticket.sequence
+        if self.faulted || !self.latest().is_some_and(|r| r.sequence == ticket.sequence
             && r.generation == ticket.generation && r.outcome == AuthOutcome::Started) {
             return self.refuse();
         }
-        self.records.last_mut().ok_or("Authentication evidence is missing.")
+        self.latest_after_limit.as_mut().or_else(|| self.records.last_mut())
+            .ok_or("Authentication evidence is missing.")
     }
 
     pub fn remote_entered(&mut self, ticket: AuthTicket) -> Result<(), &'static str> {
@@ -97,7 +112,8 @@ impl AuthJournal {
     }
 
     pub fn require_complete(&self) -> Result<(), &'static str> {
-        if self.faulted || self.records.iter().any(|r| r.outcome == AuthOutcome::Started || r.retained_io) {
+        if self.faulted || self.records.iter().chain(self.latest_after_limit.iter())
+            .any(|r| r.outcome == AuthOutcome::Started || r.retained_io) {
             return Err("Authentication evidence incomplete or owner retained.");
         }
         Ok(())

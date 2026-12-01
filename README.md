@@ -23,9 +23,10 @@ Compatibility across revisions is unguaranteed. Use disposable test data.
 - A Windows runtime and sample native client that connect over authenticated
   local named pipes within a trusted Windows user session. The runtime supports
   explicit shutdown and reopen.
-- A Windows desktop client for one pre-enrolled local Instance. Close the
-  window to leave the runtime running, or quit to request and confirm runtime
-  shutdown. [Desktop guide](apps/desktop/README.md)
+- A Windows desktop client for one local Instance. Close the window to hide
+  Yokai in the tray, or quit to request and confirm runtime shutdown. For an
+  Instance created by Yokai, the desktop can restart the runtime while the
+  app is in the tray. [Desktop guide](apps/desktop/README.md)
 
 See the [headless demonstration](docs/m1-conversation-core.md), the
 [Windows runtime guide](docs/m1-local-runtime.md) and the
@@ -45,7 +46,7 @@ and the [runtime validation boundary](docs/m1-local-runtime.md#validation-bounda
 
 ## Planned
 
-- Automatic process supervision.
+- Runtime supervision independent of the desktop process.
 - Real model adapters and credential management.
 
 ## Workspace layout

@@ -199,7 +199,7 @@ fn ensure_directory(path: &Path) -> Result<(), String> {
     intent::ordinary(path, true)
 }
 
-fn create_file(path: &Path) -> io::Result<File> {
+pub(crate) fn create_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 

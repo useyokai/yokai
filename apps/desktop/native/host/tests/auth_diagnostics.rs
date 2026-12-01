@@ -113,17 +113,25 @@ fn status_before_remote_and_duplicate_remote_are_refused() {
 }
 
 #[test]
-fn history_has_fixed_count_and_encoded_size_bounds() {
+fn authentication_continues_after_the_history_limit() {
     let mut log = AuthJournal::default();
-    for generation in 1..=MAX_AUTH_ATTEMPTS as u64 {
+    for generation in 1..=17 {
         let key = log.begin(generation).unwrap();
-        log.finish(key, Some((FailureKind::Authentication, false))).unwrap();
+        assert_eq!(key.sequence, generation);
+        log.remote_entered(key).unwrap();
+        log.remote_succeeded(key).unwrap();
+        log.status_confirmed(key).unwrap();
+        log.finish(key, None).unwrap();
     }
-    assert!(log.require_complete().is_ok());
-    assert!(serde_json::to_vec(&log).unwrap().len() < 8192);
-    assert!(log.begin(MAX_AUTH_ATTEMPTS as u64 + 1).is_err());
     assert_eq!(log.records().len(), MAX_AUTH_ATTEMPTS);
-    assert!(log.faulted());
+    assert_eq!(log.records().last().unwrap().sequence, 16);
+    assert!(serde_json::to_vec(&log).unwrap().len() < 8192);
+    assert!(log.require_complete().is_ok());
+
+    let retained = log.begin(18).unwrap();
+    log.finish(retained, Some((FailureKind::Timeout, true))).unwrap();
+    assert!(log.require_complete().is_err());
+    assert!(log.begin(19).is_err());
 }
 
 #[test]

@@ -20,6 +20,8 @@ use windows::{
 };
 use crate::{connection::{Bridge, RuntimeInput}, first_run::Setup, intent::ordinary};
 
+pub(crate) const TRAY_ID: &str = "yokai-tray";
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesktopEnrollment {
@@ -375,7 +377,9 @@ impl Life {
         let measured=Instant::now();
         if measured.duration_since(self.sampled)>Duration::from_secs(10) { return Err("Native observation cadence exceeded.".into()); }
         let facts=self.app.state::<Bridge>().facts()?;
-        self.record(serde_json::json!({"event":"observation","elapsed_seconds":measured.duration_since(self.started).as_secs_f64(),"profile":folder,"version":version,"browser_pid":self.flags.browser,"processes":processes,"process_infos_changed":self.flags.changed.replace(false),"browser_exit":self.flags.exit.get(),"native_facts":facts,"external_identity_and_job_check_required":true}))?;
+        if self.log_bytes < 7 * 1024 * 1024 {
+            self.record(serde_json::json!({"event":"observation","elapsed_seconds":measured.duration_since(self.started).as_secs_f64(),"profile":folder,"version":version,"browser_pid":self.flags.browser,"processes":processes,"process_infos_changed":self.flags.changed.replace(false),"browser_exit":self.flags.exit.get(),"native_facts":facts,"external_identity_and_job_check_required":true}))?;
+        }
         if Instant::now().duration_since(self.sampled)>Duration::from_secs(10) { return Err("Native observation completion exceeded cadence.".into()); }
         self.sampled=measured; Ok(())
     }
@@ -394,6 +398,47 @@ impl Life {
         }
     }
 
+    fn hide_in_tray(&mut self) -> Result<(), String> {
+        let snapshot = self.app.state::<Bridge>().admit(crate::commands::Action::Snapshot)?;
+        if snapshot.setup.is_some() || self.app.tray_by_id(TRAY_ID).is_none() {
+            return self.close(false);
+        }
+        let window = self.window.as_ref().ok_or("Missing desktop window.")?;
+        if window.is_visible().map_err(|error| error.to_string())? {
+            window.hide().map_err(|error| error.to_string())?;
+            if self.log_bytes < 7 * 1024 * 1024 {
+                self.record(serde_json::json!({"event":"tray_hidden","elapsed_seconds":self.started.elapsed().as_secs_f64()}))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_from_tray(&mut self) -> Result<(), String> {
+        if self.closing.is_some() {
+            return Ok(());
+        }
+        let window = self.window.as_ref().ok_or("Missing desktop window.")?;
+        let was_hidden = !window.is_visible().map_err(|error| error.to_string())?;
+        let opening = if was_hidden && !self.failed {
+            Some(self.app.state::<Bridge>().request_tray_refresh()?)
+        } else {
+            None
+        };
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        if let Some(view) = opening
+            && self.log_bytes < 7 * 1024 * 1024
+        {
+            self.record(serde_json::json!({
+                "event": "tray_opened",
+                "elapsed_seconds": self.started.elapsed().as_secs_f64(),
+                "connection": view.connection,
+                "send_available": view.availability.submit,
+            }))?;
+        }
+        Ok(())
+    }
+
     fn close(&mut self, confirmed_quit_only: bool) -> Result<(), String> {
         if self.closing.is_none()
             && self.app.state::<Bridge>().begin_window_close(confirmed_quit_only)?
@@ -407,7 +452,7 @@ impl Life {
         if CALLBACK_FAULT.with(Cell::get) || self.flags.fault.get() { return Err("Native callback or reentrancy failed.".into()); }
         if self.sampled.elapsed()>Duration::from_secs(10) { return Err("Native observation stale.".into()); }
         match self.flags.shortcut.take() {
-            Some(Shortcut::Close) => self.close(false)?,
+            Some(Shortcut::Close) => self.hide_in_tray()?,
             Some(Shortcut::Quit) => self.quit(),
             None => (),
         }
@@ -435,7 +480,8 @@ impl Life {
             // between periodic observations. The worker has already joined here.
             let facts=self.app.state::<Bridge>().facts()?;
             facts.authentication.require_complete().map_err(str::to_owned)?;
-            self.record(serde_json::json!({"event":"native_close_observed","elapsed_seconds":self.started.elapsed().as_secs_f64(),"runtime_exit_not_inferred":true,"external_host_helper_departure_required":true,"native_facts":facts}))?;
+            let tray_removed = self.app.remove_tray_by_id(TRAY_ID).is_some();
+            self.record(serde_json::json!({"event":"native_close_observed","elapsed_seconds":self.started.elapsed().as_secs_f64(),"runtime_exit_not_inferred":true,"external_host_helper_departure_required":true,"tray_removed":tray_removed,"native_facts":facts}))?;
             if self.closing.is_none_or(|t|t.elapsed()>Duration::from_secs(20)) { return Err("Terminal native close bound exceeded.".into()); }
             EXIT_READY.with(|v|v.set(true)); self.app.exit(0);
         }
@@ -457,7 +503,7 @@ unsafe extern "system" fn timer(_: HWND, _: u32, id: usize, _: u32) {
 pub fn event(event: RunEvent) {
     match event {
         RunEvent::WindowEvent { label,event:WindowEvent::CloseRequested { api,.. },.. } if label=="main" => {
-            api.prevent_close(); request_window_close();
+            api.prevent_close(); request_tray_hide();
         }
         RunEvent::WindowEvent { label,event:WindowEvent::Destroyed,.. } if label=="main" => with_life(|life| {
             if let Err(reason)=controller_destroyed(life.closing.is_some(),life.destroy_requested) { life.stop(reason); }
@@ -472,6 +518,24 @@ pub fn event(event: RunEvent) {
 
 pub fn request_quit() {
     with_life(Life::quit);
+}
+
+pub(crate) fn request_tray_open() {
+    with_life(|life| {
+        if let Err(reason) = life.open_from_tray() {
+            eprintln!("Cannot open Yokai from the tray: {reason}");
+        }
+    });
+}
+
+fn request_tray_hide() {
+    with_life(|life| {
+        if life.closing.is_none() && !life.failed
+            && let Err(reason) = life.hide_in_tray()
+        {
+            life.stop(&reason);
+        }
+    });
 }
 
 fn request_window_close() {
