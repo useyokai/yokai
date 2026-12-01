@@ -9,19 +9,25 @@ setup** to check the original launch. An existing enrollment opens as before.
 bridge types may change between revisions. Use disposable test data and
 build the runtime and desktop from the same source revision.
 
-Press **Ctrl+W** or use the window Close button to close Yokai and leave the
-runtime running. Ctrl+W also works while the message box has focus. Reopen
-Yokai with the same enrollment while the runtime is running to restore the
-saved conversation automatically.
+After setup, press **Ctrl+W** or use the window Close button to hide Yokai in
+the Windows tray and leave the runtime running. Ctrl+W also works while the
+message box has focus. Choose **Open Yokai** from the tray to return to your
+conversation. Yokai checks the connection before enabling **Send** and
+reconnects if the idle session expired.
+
+For an Instance created with **New Instance**, Yokai can restart the runtime
+up to twice per desktop session after a confirmed process exit, including
+while the window is hidden.
 
 Choose **File > Shut down runtime** to stop the runtime. Yokai checks the
-connection and can refresh an expired session on the same runtime. Close the
-window after Yokai shows **Runtime stopped**. **Runtime shutdown could not be
-confirmed** means the outcome remains uncertain.
+connection and can refresh an expired session on the same runtime. Use
+**Quit Yokai** to exit after the app shows **Runtime stopped**. **Runtime
+shutdown could not be confirmed** means the outcome remains uncertain.
 
-Choose **File > Quit Yokai** or press **Ctrl+Q** to shut down the local runtime
-and close Yokai. The window closes after shutdown is confirmed. If shutdown
-cannot be confirmed, Yokai stays open and shows the status.
+Choose **Quit Yokai** from the tray or the **File** menu, or press **Ctrl+Q**
+to shut down the local runtime and exit Yokai. If you quit during a reconnect
+with no unresolved turn, Yokai waits for the reconnect to finish before
+requesting shutdown. Yokai exits after it confirms shutdown.
 
 ## Enrollment
 

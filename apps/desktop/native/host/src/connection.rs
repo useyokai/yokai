@@ -674,7 +674,7 @@ impl Worker {
                 }
                 self.remote=None;
             } else if let Ok(mut state)=self.shared.0.lock() {
-                if state.matches(ticket) { state.busy=false; let _=state.bump(); }
+                state.complete_action(ticket);
             }
         }
     }

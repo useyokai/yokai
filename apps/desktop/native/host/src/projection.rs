@@ -53,6 +53,7 @@ pub struct BridgeState {
     pub response: Option<Response>,
     pub io_inflight: bool,
     quit_pending: bool,
+    reconnecting: bool,
     pub(crate) restart_waiting: bool,
     tray_refresh_pending: bool,
 }
@@ -62,7 +63,7 @@ impl BridgeState {
         Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
             availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
                 create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, restart_waiting: false, tray_refresh_pending: false }
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, reconnecting: false, restart_waiting: false, tray_refresh_pending: false }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -147,6 +148,7 @@ impl BridgeState {
         if matches!(action, Action::Connect | Action::TrayRefresh | Action::Shutdown | Action::CreateInstance | Action::CheckSetup) {
             self.generation = self.generation.checked_add(1).ok_or("Generation exhausted.")?;
         }
+        self.reconnecting = matches!(action, Action::Connect | Action::TrayRefresh);
         match action {
             Action::Connect => self.view.connection = ConnectionState::Connecting,
             Action::TrayRefresh => {
@@ -170,6 +172,11 @@ impl BridgeState {
         if self.quit_pending {
             return Ok(false);
         }
+        if self.reconnecting && !self.closing && !self.fatal && self.view.pending.is_none() {
+            // Let the active reconnect keep its ticket. The worker will schedule Shutdown.
+            self.quit_pending = true;
+            return Ok(false);
+        }
         let already_stopped = matches!(self.view.connection, ConnectionState::RuntimeStopped);
         if (already_stopped || self.view.setup == Some(SetupState::Ready)) && self.can_shutdown() {
             self.quit_pending = true;
@@ -178,6 +185,20 @@ impl BridgeState {
         self.reserve(Action::Shutdown)?;
         self.quit_pending = true;
         Ok(true)
+    }
+
+    pub(crate) fn complete_action(&mut self, ticket: Ticket) {
+        if !self.matches(ticket) {
+            return;
+        }
+        self.busy = false;
+        if std::mem::take(&mut self.reconnecting) && std::mem::take(&mut self.quit_pending) {
+            if self.request_quit().is_err() {
+                self.fail(FailureKind::ShutdownUnconfirmed, WriteCertainty::Unknown, false);
+            }
+        } else {
+            let _ = self.bump();
+        }
     }
 
     pub fn begin_window_close(&mut self, confirmed_quit_only: bool) -> bool {
@@ -218,12 +239,14 @@ impl BridgeState {
     }
     pub fn close(&mut self) {
         self.quit_pending = false;
+        self.reconnecting = false;
         self.tray_refresh_pending = false;
         self.closing = true; self.queued = None; let _ = self.bump();
         if let Some(waker)=self.response_ready(Err("Desktop is closing; preserve original intent.".into())) { waker.wake(); }
     }
     pub fn fail(&mut self, kind: FailureKind, certainty: WriteCertainty, fatal: bool) {
         self.quit_pending = false;
+        self.reconnecting = false;
         let certainty=if self.view.pending.as_ref().is_some_and(|p|matches!(p.phase,IntentPhase::Accepted|IntentPhase::Held|IntentPhase::CompletionUnknown))
             || self.view.failure.as_ref().is_some_and(|f|matches!(f.write_certainty,WriteCertainty::DurablyAccepted)) {
             WriteCertainty::DurablyAccepted
@@ -344,5 +367,44 @@ mod tray_refresh_tests {
         state.queued.take();
         state.busy = false;
         assert!(!state.snapshot().unwrap().availability.submit);
+    }
+
+    #[test]
+    fn quit_is_accepted_during_a_tray_reconnect() {
+        let mut state = connected();
+        state.request_tray_refresh();
+        let ticket = state.reserve(Action::TrayRefresh).unwrap();
+        state.queued.take();
+
+        assert!(!state.request_quit().unwrap());
+        assert!(!state.request_quit().unwrap());
+        assert!(state.matches(ticket));
+        assert!(!state.begin_window_close(true));
+        assert!(state.queued.is_none());
+
+        state.view.connection = ConnectionState::Connected;
+        state.complete_action(ticket);
+        assert!(matches!(state.queued.take(), Some(Action::Shutdown)));
+        assert!(!state.snapshot().unwrap().availability.submit);
+        assert!(!state.begin_window_close(true));
+
+        state.confirm_runtime_stopped();
+        let shutdown_ticket = Ticket { generation: state.generation, revision: state.revision };
+        state.complete_action(shutdown_ticket);
+        assert!(state.begin_window_close(true));
+    }
+
+    #[test]
+    fn deferred_quit_does_not_close_after_failed_reconnect() {
+        let mut state = connected();
+        state.request_tray_refresh();
+        state.reserve(Action::TrayRefresh).unwrap();
+        state.queued.take();
+        state.request_quit().unwrap();
+
+        state.fail(FailureKind::Timeout, WriteCertainty::Unknown, false);
+        assert!(state.queued.is_none());
+        assert!(matches!(state.snapshot().unwrap().connection, ConnectionState::Blocked));
+        assert!(!state.begin_window_close(true));
     }
 }
