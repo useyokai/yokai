@@ -12,7 +12,9 @@ export const desktop = {
   createInstance: () => invoke<ViewSnapshot>('create_instance'),
   checkSetup: () => invoke<ViewSnapshot>('check_setup'),
   connect: () => invoke<ViewSnapshot>('connect'),
-  submit: (request: SubmitRequest) => invoke<ViewSnapshot>('submit', { request }),
+  submit: (request: SubmitRequest) =>
+    invoke<ViewSnapshot>('submit', { request }),
   reconcile: () => invoke<ViewSnapshot>('reconcile'),
-  saveDraft: (request: SaveDraftRequest) => invoke<ViewSnapshot>('save_draft', { request }),
+  saveDraft: (request: SaveDraftRequest) =>
+    invoke<ViewSnapshot>('save_draft', { request }),
 };

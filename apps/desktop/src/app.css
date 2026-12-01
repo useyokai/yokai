@@ -11,7 +11,9 @@
 
 body {
   margin: 0;
-  font: 500 var(--text-yokai-md)/var(--text-yokai-md--line-height) var(--font-yokai-text);
+  font:
+    500 var(--text-yokai-md) / var(--text-yokai-md--line-height)
+    var(--font-yokai-text);
   font-synthesis: none;
 }
 
@@ -24,20 +26,35 @@ body {
 .titlebar {
   display: flex;
   min-height: 3.3rem;
-  gap: .55rem;
+  gap: 0.55rem;
   align-items: center;
   border-bottom: 1px solid var(--yokai-line);
-  padding: .4rem 1.25rem;
+  padding: 0.4rem 1.25rem;
   background: var(--yokai-surface);
 }
-.titlebar h1 { font: italic 900 1.5rem/1 var(--font-yokai); letter-spacing: -.055em; }
+.titlebar h1 {
+  font: italic 900 1.5rem / 1 var(--font-yokai);
+  letter-spacing: -0.055em;
+}
 .yokai-mark {
   display: block;
   flex: none;
   width: 1.65rem;
   aspect-ratio: 1;
   background: var(--yokai-accent);
-  clip-path: polygon(0 4%, 30% 16%, 50% 39%, 70% 16%, 100% 4%, 78% 49%, 58% 69%, 49% 96%, 30% 75%, 37% 57%, 17% 36%);
+  clip-path: polygon(
+    0 4%,
+    30% 16%,
+    50% 39%,
+    70% 16%,
+    100% 4%,
+    78% 49%,
+    58% 69%,
+    49% 96%,
+    30% 75%,
+    37% 57%,
+    17% 36%
+  );
 }
 .chat-pane {
   display: grid;
@@ -45,22 +62,34 @@ body {
   min-width: 0;
   min-height: 0;
 }
-.chat-column { width: min(calc(100% - 3rem), 43rem); margin-inline: auto; }
+.chat-column {
+  width: min(calc(100% - 3rem), 43rem);
+  margin-inline: auto;
+}
 .input-dock {
   border-top: 1px solid var(--yokai-line);
-  padding-block: .6rem 1rem;
+  padding-block: 0.6rem 1rem;
   background: var(--yokai-surface);
 }
-.quiet { color: var(--yokai-text-2); font-size: var(--text-yokai-sm); }
+.quiet {
+  color: var(--yokai-text-2);
+  font-size: var(--text-yokai-sm);
+}
 
 @media (max-width: 34rem) {
-  .titlebar { padding-inline: .8rem; }
-  .chat-column { width: calc(100% - 1.35rem); }
+  .titlebar {
+    padding-inline: 0.8rem;
+  }
+  .chat-column {
+    width: calc(100% - 1.35rem);
+  }
 }
 @media (max-height: 34rem) {
-  .chat-pane { grid-template-rows: auto minmax(3rem, 1fr) minmax(0, max-content); }
+  .chat-pane {
+    grid-template-rows: auto minmax(3rem, 1fr) minmax(0, max-content);
+  }
   .input-dock {
     overflow-y: auto;
-    padding-block: .35rem .6rem;
+    padding-block: 0.35rem 0.6rem;
   }
 }

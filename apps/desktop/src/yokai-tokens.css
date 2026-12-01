@@ -25,20 +25,26 @@
   --yokai-slant: 14deg;
   --yokai-radius: 0px;
   --yokai-radius-box: 0px;
-  --yokai-hatch: repeating-linear-gradient(135deg, rgb(255 255 255 / .025) 0 2px, transparent 2px 6px);
+  --yokai-hatch: repeating-linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.025) 0 2px,
+    transparent 2px 6px
+  );
   --radius-yokai-round: 9999px;
   --height-yokai-sm: 2rem;
   --height-yokai-md: 2.5rem;
   --height-yokai-lg: 3.25rem;
   --z-index-yokai-raised: 1;
 
-  --font-yokai: "Montserrat Variable", Montserrat, ui-sans-serif, system-ui, sans-serif;
-  --font-yokai-text: "Outfit Variable", Outfit, ui-sans-serif, system-ui, sans-serif;
-  --text-yokai-xs: .75rem;
+  --font-yokai:
+    "Montserrat Variable", Montserrat, ui-sans-serif, system-ui, sans-serif;
+  --font-yokai-text:
+    "Outfit Variable", Outfit, ui-sans-serif, system-ui, sans-serif;
+  --text-yokai-xs: 0.75rem;
   --text-yokai-xs--line-height: 1rem;
-  --text-yokai-sm: .8125rem;
+  --text-yokai-sm: 0.8125rem;
   --text-yokai-sm--line-height: 1.125rem;
-  --text-yokai-md: .9375rem;
+  --text-yokai-md: 0.9375rem;
   --text-yokai-md--line-height: 1.25rem;
   --text-yokai-lg: 1.1875rem;
   --text-yokai-lg--line-height: 1.5rem;
@@ -49,13 +55,21 @@
   --yokai-dur-fast: 140ms;
   --yokai-dur-base: 240ms;
   --yokai-dur-slow: 420ms;
-  --yokai-ease-out: cubic-bezier(.2, .7, .2, 1);
-  --yokai-ease-spring: cubic-bezier(.34, 1.7, .5, 1);
-  --yokai-press-scale: .94;
+  --yokai-ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --yokai-ease-spring: cubic-bezier(0.34, 1.7, 0.5, 1);
+  --yokai-press-scale: 0.94;
   --animate-yokai-sheen: yokai-sheen var(--yokai-dur-slow) var(--yokai-ease-out);
 }
 
 @keyframes yokai-sheen {
-  from { background-position: -100% 0, 0 0; }
-  to { background-position: 200% 0, 0 0; }
+  from {
+    background-position:
+      -100% 0,
+      0 0;
+  }
+  to {
+    background-position:
+      200% 0,
+      0 0;
+  }
 }
