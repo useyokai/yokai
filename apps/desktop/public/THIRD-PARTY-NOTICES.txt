@@ -2,6 +2,7 @@ The design tokens, icon paths, and Svelte component styles in the Yokai desktop 
 https://github.com/maosensen/zzzUI
 https://zzzui.catforest.dev/r/foundation.json
 https://zzzui.catforest.dev/r/icons.json
+https://zzzui.catforest.dev/r/tooltip.json
 
 MIT License
 

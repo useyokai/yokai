@@ -3,6 +3,7 @@
   import { pendingLabel } from '../view';
   import Avatar from './Avatar.svelte';
   import Bubble from './Bubble.svelte';
+  import CopyMessage from './CopyMessage.svelte';
   import Marker from './Marker.svelte';
   import Message from './Message.svelte';
   import MessageScroller from './MessageScroller.svelte';
@@ -27,9 +28,11 @@
       <div class="turn" role="group" aria-label="Committed exchange">
         <Message align="end" speaker="You">
           <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
+          {#snippet footer()}<CopyMessage text={turn.prompt} />{/snippet}
         </Message>
         <Message speaker="Yokai" {avatar}>
           <p class="message-text reply-text">{turn.reply}</p>
+          {#snippet footer()}<CopyMessage text={turn.reply} />{/snippet}
         </Message>
       </div>
     {/each}

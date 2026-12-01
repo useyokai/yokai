@@ -2,6 +2,7 @@
   import { onMount, type Snippet } from 'svelte';
   import Button from './Button.svelte';
   import Icon from './Icon.svelte';
+  import Tooltip from './Tooltip.svelte';
 
   let { labelledBy, children }: { labelledBy: string; children: Snippet } = $props();
   const followThreshold = 48;
@@ -139,9 +140,11 @@
   {/if}
   {#if !following}
     <div class="scroller-jump" data-slot="message-scroller-button">
-      <Button cut="none" aria-label="Scroll to the newest" onclick={jumpToNewest}>
-        <Icon name="arrow-down" />
-      </Button>
+      <Tooltip label="Scroll to the newest">
+        <Button cut="none" aria-label="Scroll to the newest" onclick={jumpToNewest}>
+          <Icon name="arrow-down" />
+        </Button>
+      </Tooltip>
     </div>
   {/if}
 </div>
