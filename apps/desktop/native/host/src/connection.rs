@@ -4,6 +4,7 @@ use yokai_desktop_contract::*;
 use yokai_ipc::{Endpoint, Enrollment, Remote, Reply, Request, RunStatus};
 use yokai_platform::local_ipc::IoError;
 use crate::auth_diagnostics::{AuthJournal, AuthTicket};
+use crate::supervisor::windows::Supervisor;
 use crate::{first_run::Setup, commands::Action, intent::{Phase, Store}, projection::{self, BridgeState, OperationFacts, Replay, Response, Ticket}};
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -31,12 +32,12 @@ type EnrolledGuard = Arc<Mutex<Option<Arc<yokai_platform::InstanceLock>>>>;
 
 impl Bridge {
     pub fn start(runtime: Option<RuntimeInput>, client: &std::path::Path) -> Result<Self, String> {
-        Self::start_host(runtime, client, None, false)
+        Self::start_host(runtime, client, None, false, None)
     }
 
     pub(crate) fn start_host(
         runtime: Option<RuntimeInput>, client: &std::path::Path,
-        setup: Option<Setup>, auto_connect: bool,
+        setup: Option<Setup>, auto_connect: bool, app_data: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         let store = runtime.as_ref().map(|r| Store::open(client, &r.enrollment.instance)).transpose()?;
         // Even a WebView-only admission owns the client/profile reservation.
@@ -56,6 +57,7 @@ impl Bridge {
             shared: shared.clone(),
             facts: facts.clone(),
             setup,
+            supervisor: app_data.map(Supervisor::new),
             enrolled_guard: enrolled_guard.clone(),
             runtime,
             store,
@@ -146,6 +148,7 @@ struct Worker {
     facts: Arc<Mutex<NativeFacts>>,
     setup: Option<Setup>,
     enrolled_guard: EnrolledGuard,
+    supervisor: Option<Supervisor>,
     runtime: Option<RuntimeInput>,
     store: Option<Store>,
     remote: Option<Remote>,
@@ -156,6 +159,7 @@ struct Worker {
 #[derive(Clone, Copy)]
 enum ConnectPurpose<'a> {
     RestoreConversation,
+    Restart(&'a Endpoint),
     FirstRun(&'a Endpoint),
     Shutdown,
 }
@@ -294,7 +298,7 @@ impl Worker {
                 crate::intent::ordinary(&endpoint_path, false).map_err(|_| Failure::transport())?;
                 yokai_ipc::read_control(&endpoint_path).map_err(|_| Failure::transport())?
             }
-            ConnectPurpose::FirstRun(expected) => expected.clone(),
+            ConnectPurpose::FirstRun(expected) | ConnectPurpose::Restart(expected) => expected.clone(),
             // An explicit shutdown may refresh the same authenticated runtime only.
             ConnectPurpose::Shutdown => self.authenticated_endpoint.clone().ok_or_else(Failure::transport)?,
         };
@@ -314,7 +318,7 @@ impl Worker {
         }
         self.facts.lock().map_err(|_| Failure::transport())?
             .authentication.status_confirmed(auth).map_err(|_| Failure::transport())?;
-        if matches!(purpose, ConnectPurpose::RestoreConversation) {
+        if matches!(purpose, ConnectPurpose::RestoreConversation | ConnectPurpose::Restart(_)) {
             self.publish(ticket, |state| {
                 state.connected = true;
                 state.view.connection = ConnectionState::Connected;
@@ -324,6 +328,7 @@ impl Worker {
             if self.store.as_ref().is_some_and(|store| store.value.conversation.is_some()) {
                 self.reconcile(ticket)?;
             }
+            self.watch_runtime(&endpoint)?;
             self.authenticated_endpoint = Some(endpoint);
         }
         Ok(())
@@ -350,6 +355,7 @@ impl Worker {
         }
         self.store = Some(store);
         let epoch = prepared.endpoint.epoch.runtime_epoch.to_string();
+        self.watch_runtime(&prepared.endpoint)?;
         self.authenticated_endpoint = Some(prepared.endpoint);
         self.publish(ticket, |state| {
             state.has_runtime = true;
@@ -359,6 +365,59 @@ impl Worker {
             state.view.epoch = Some(epoch);
             state.view.failure = None;
         })
+    }
+
+    fn watch_runtime(&mut self, endpoint: &Endpoint) -> Result<(), Failure> {
+        if let Some(((supervisor, input), remote)) = self.supervisor.as_mut()
+            .zip(self.runtime.as_ref()).zip(self.remote.as_ref())
+            && supervisor.enabled(input).map_err(|_| Failure::persistence())?
+        {
+            supervisor.watch(remote.watch_process().map_err(|_| Failure::transport())?, endpoint.clone());
+        }
+        Ok(())
+    }
+
+    fn restart_if_due(&mut self) -> Option<(Endpoint, Ticket)> {
+        let supervisor = self.supervisor.as_mut()?;
+        let mut state = self.shared.0.lock().ok()?;
+        if !state.idle() || state.queued.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        match supervisor.observe_exit(now) {
+            Ok(true) => {
+                self.remote = None;
+                self.authenticated_endpoint = None;
+                state.confirm_runtime_stopped();
+                state.restart_waiting = supervisor.waiting();
+                if state.restart_waiting {
+                    state.view.connection = ConnectionState::Connecting;
+                }
+                let _ = state.bump();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("Cannot confirm the runtime process exit: {error}");
+                supervisor.disable();
+                return None;
+            }
+        }
+        let endpoint = supervisor.take(now)?;
+        state.restart_waiting = false;
+        let ticket = state.reserve(Action::Connect).ok()?;
+        state.queued.take();
+        Some((endpoint, ticket))
+    }
+
+    fn restart(&mut self, previous: &Endpoint, ticket: &mut Ticket) -> Result<(), Failure> {
+        self.open()?;
+        let supervisor = self.supervisor.as_ref().ok_or_else(Failure::persistence)?;
+        let input = self.runtime.as_ref().ok_or_else(Failure::persistence)?;
+        let endpoint = supervisor.restart(input, previous).map_err(|error| {
+            eprintln!("Automatic runtime restart could not be confirmed: {error}");
+            Failure::persistence()
+        })?;
+        self.connect(ticket, ConnectPurpose::Restart(&endpoint))
     }
 
     fn reconcile(&mut self, ticket: &mut Ticket) -> Result<(), Failure> {
@@ -468,6 +527,16 @@ impl Worker {
         } else { Err(Failure::transport()) }
     }
     fn shutdown(&mut self, ticket: &mut Ticket) -> Result<(), Failure> {
+        if let Some((supervisor, input)) = self.supervisor.as_mut().zip(self.runtime.as_ref()) {
+            supervisor.stop(input).map_err(|_| Failure::persistence())?;
+            if supervisor.peer_exited().map_err(|_| Failure::transport())?
+                || self.authenticated_endpoint.is_none() && self.remote.is_none()
+            {
+                self.remote = None;
+                self.authenticated_endpoint = None;
+                return self.publish(ticket, BridgeState::confirm_runtime_stopped);
+            }
+        }
         // A failed Status probe is read-only. Refresh a settled session before
         // sending Shutdown, and never retry Shutdown after transmission begins.
         match self.exchange(Request::Status) {
@@ -499,20 +568,36 @@ impl Worker {
         loop {
             let next={
                 let Ok(mut state)=self.shared.0.lock() else { return; };
-                while state.queued.is_none() && !state.closing && !state.fatal {
-                    state=match self.shared.1.wait(state) { Ok(s)=>s,Err(_)=>return };
+                if state.queued.is_none() && !state.closing && !state.fatal {
+                    state = if self.supervisor.is_some() {
+                        match self.shared.1.wait_timeout(state, Duration::from_millis(250)) {
+                            Ok((state, _)) => state,
+                            Err(_) => return,
+                        }
+                    } else {
+                        match self.shared.1.wait(state) { Ok(state) => state, Err(_) => return }
+                    };
                 }
                 if state.closing || state.fatal { return; }
                 let ticket=Ticket { generation:state.generation,revision:state.revision };
                 state.queued.take().map(|a|(a,ticket))
             };
-            let Some((action,mut ticket))=next else { continue; };
+            let (action, mut ticket, restart) = match next {
+                Some((action, ticket)) => (action, ticket, None),
+                None => match self.restart_if_due() {
+                    Some((endpoint, ticket)) => (Action::Connect, ticket, Some(endpoint)),
+                    None => continue,
+                },
+            };
             if self.store.as_ref().is_none_or(|s|s.value.intent.is_none()) { self.operation=OperationFacts::default(); }
             let setting_up = matches!(action, Action::CreateInstance | Action::CheckSetup);
             let outcome=match action {
                 Action::CreateInstance => self.finish_setup(true, &mut ticket),
                 Action::CheckSetup => self.finish_setup(false, &mut ticket),
-                Action::Connect=>self.connect(&mut ticket, ConnectPurpose::RestoreConversation),
+                Action::Connect => match restart {
+                    Some(previous) => self.restart(&previous, &mut ticket),
+                    None => self.connect(&mut ticket, ConnectPurpose::RestoreConversation),
+                },
                 Action::Reconcile=>self.reconcile(&mut ticket),
                 Action::Submit(text)=>self.submit(text,&mut ticket),
                 Action::SaveDraft(text)=>{

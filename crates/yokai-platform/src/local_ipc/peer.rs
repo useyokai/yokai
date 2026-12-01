@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, LocalFree, WAIT_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
@@ -229,8 +229,21 @@ impl Peer {
         Ok(peer)
     }
 
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { handle: self.handle.try_clone()?, identity: self.identity })
+    }
+
+    /// Observe exit on the authenticated process handle, even after its PID is reused.
+    pub fn has_exited(&self) -> io::Result<bool> {
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     pub fn check_alive(&self) -> io::Result<()> {
-        if unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+        if self.has_exited()? {
             return Err(denied("pipe peer liveness unconfirmed"));
         }
         Ok(())

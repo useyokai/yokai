@@ -9,11 +9,14 @@ pub mod connection;
 pub mod lifecycle;
 #[cfg(windows)]
 mod first_run;
+#[cfg(any(windows, test))]
+mod supervisor;
 
 #[cfg(windows)]
 pub fn run() -> Result<i32, String> {
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     use tauri::menu::{Menu, MenuItem, Submenu};
+    use tauri::tray::TrayIconBuilder;
 
     if std::env::args_os().nth(1).is_some() {
         return Err("Launch Yokai using its saved desktop enrollment.".into());
@@ -43,16 +46,28 @@ pub fn run() -> Result<i32, String> {
                     let _ = bridge.admit(commands::Action::Shutdown);
                 }
             }
-            "quit-yokai" => lifecycle::request_quit(),
+            "quit-yokai" | "tray-quit-yokai" => lifecycle::request_quit(),
+            "tray-open-yokai" => lifecycle::request_tray_open(),
             _ => (),
         })
         .setup(|app| {
-            let launch = lifecycle::Launch::from_app_data(&app.path().app_local_data_dir()?)
+            let app_data = app.path().app_local_data_dir()?;
+            let launch = lifecycle::Launch::from_app_data(&app_data)
                 .map_err(std::io::Error::other)?;
             let bridge = connection::Bridge::start_host(
                 launch.runtime.clone(), &launch.client, launch.setup.clone(), launch.auto_connect,
+                Some(&app_data),
             )
                 .map_err(std::io::Error::other)?;
+            let open = MenuItem::with_id(app, "tray-open-yokai", "Open Yokai", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "tray-quit-yokai", "Quit Yokai", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open, &quit])?;
+            let icon = app.default_window_icon().ok_or_else(|| std::io::Error::other("Tray icon is missing."))?;
+            TrayIconBuilder::with_id(lifecycle::TRAY_ID)
+                .icon(icon.clone())
+                .tooltip("Yokai")
+                .menu(&tray_menu)
+                .build(app)?;
             app.manage(bridge);
             let built = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Yokai").inner_size(1100.0, 760.0)

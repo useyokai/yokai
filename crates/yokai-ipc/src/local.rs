@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use yokai_platform::local_ipc::{Client, ImagePin, IoError, Pipe, PipeName, ProcessIdentity, replace_file};
+use yokai_platform::local_ipc::{Client, ImagePin, IoError, Peer, Pipe, PipeName, ProcessIdentity, replace_file};
 
 pub fn read_control<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut bytes = Vec::new();
@@ -78,6 +78,10 @@ impl Remote {
         PipeName::from_nonce(&ready.session)?;
         let binding = Binding { epoch: hello.epoch, session: ready.session };
         Ok(Self { transport, binding, next_send: 1, next_recv: 1 })
+    }
+
+    pub fn watch_process(&self) -> io::Result<Peer> {
+        self.transport.peer.try_clone()
     }
 
     pub fn send(&mut self, request: Request) -> Result<u64, IoError> {

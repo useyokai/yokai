@@ -53,6 +53,7 @@ pub struct BridgeState {
     pub response: Option<Response>,
     pub io_inflight: bool,
     quit_pending: bool,
+    pub(crate) restart_waiting: bool,
 }
 
 impl BridgeState {
@@ -60,7 +61,7 @@ impl BridgeState {
         Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
             availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
                 create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false }
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, restart_waiting: false }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -87,9 +88,14 @@ impl BridgeState {
     }
     pub fn matches(&self, t: Ticket) -> bool { !self.closing && !self.fatal && t.generation == self.generation && t.revision == self.revision }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.native_ready && !self.busy && self.response.is_none() && !self.closing
+            && !self.fatal && !self.quit_pending
+    }
+
     pub fn availability(&self) -> Availability {
-        let idle = self.native_ready && !self.busy && self.response.is_none() && !self.closing && !self.fatal && !self.quit_pending;
-        let runtime_idle = idle && self.has_runtime;
+        let idle = self.idle();
+        let runtime_idle = idle && self.has_runtime && !self.restart_waiting;
         Availability {
             create_instance: idle && self.view.setup == Some(SetupState::Ready),
             check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
@@ -113,7 +119,7 @@ impl BridgeState {
             Action::Reconcile => allowed.reconcile, Action::SaveDraft(_) => allowed.save_draft,
             Action::CreateInstance => allowed.create_instance,
             Action::CheckSetup => allowed.check_setup,
-            Action::Shutdown => self.connected && self.can_shutdown(),
+            Action::Shutdown => (self.connected || self.restart_waiting) && self.can_shutdown(),
             Action::Snapshot => false,
         };
         if !eligible || self.queued.is_some() { return Err("Action is not currently available.".into()); }
@@ -165,6 +171,7 @@ impl BridgeState {
     }
 
     pub fn confirm_runtime_stopped(&mut self) {
+        self.restart_waiting = false;
         self.connected = false;
         self.view.connection = ConnectionState::RuntimeStopped;
         self.view.failure = None;

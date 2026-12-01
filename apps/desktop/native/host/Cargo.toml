@@ -12,7 +12,7 @@ path = "src/lib.rs"
 default = []
 
 [dependencies]
-tauri = { version = "=2.12.5", default-features = false, features = ["wry", "custom-protocol"] }
+tauri = { version = "=2.12.5", default-features = false, features = ["wry", "custom-protocol", "tray-icon"] }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 yokai-desktop-contract = { path = "../contract" }
