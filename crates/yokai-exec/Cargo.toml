@@ -16,6 +16,9 @@ test = true
 doctest = false
 
 [dependencies]
+serde = { version = "=1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "=1.0.145", optional = true }
+ureq = { version = "=3.5.2", default-features = false, optional = true }
 yokai-ipc = { path = "../yokai-ipc" }
 yokai-platform.workspace = true
 yokai-store = { path = "../yokai-store" }
@@ -25,6 +28,7 @@ yokai-types.workspace = true
 yokai-testsupport.workspace = true
 
 [features]
+ollama = ["dep:serde", "dep:serde_json", "dep:ureq"]
 test-api = ["yokai-store/test-api", "yokai-ipc/test-api", "yokai-platform/test-api"]
 
 [[bin]]

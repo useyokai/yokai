@@ -11,6 +11,8 @@ pub use conversation::{
 };
 #[cfg(windows)]
 pub mod local_runtime;
+#[cfg(feature = "ollama")]
+pub mod ollama;
 
 #[cfg(feature = "test-api")]
 pub mod test_api {

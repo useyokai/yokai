@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use yokai_store::{FakeAdmission, Instance, InstanceError, ReadError, StoreHandle, WorkerCompletion, WriteFailure};
 use yokai_types::{
     ConversationDecision as Decision, ConversationId, ConversationState,
-    CreateConversation, MAX_ACTIVE_RUNS, MessageId, PROGRESS_CAPACITY,
+    CreateConversation, FakeFailure, MAX_ACTIVE_RUNS, MessageId, PROGRESS_CAPACITY,
     ReplayCursor, ReplayPage, RunTicket, SubmitMessage,
 };
 
@@ -18,6 +18,29 @@ pub use yokai_types::FakeOutcome as ModelOutcome;
 pub struct Chunk {
     pub index: usize,
     pub text: String,
+}
+
+pub(crate) fn send_progress(
+    progress: &mpsc::SyncSender<Chunk>, mut chunk: Chunk, deadline: Instant,
+    mut on_full: impl FnMut(),
+) -> Result<(), FakeFailure> {
+    const DRAIN_GRACE: Duration = Duration::from_millis(250);
+    let mut retry_before = None;
+    loop {
+        match progress.try_send(chunk) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(FakeFailure::ProgressDisconnected),
+            Err(mpsc::TrySendError::Full(returned)) => chunk = returned,
+        }
+        let now = Instant::now();
+        let end = *retry_before.get_or_insert_with(|| deadline.min(now + DRAIN_GRACE));
+        on_full();
+        // Keep the ordered chunk in the model worker while the reader drains.
+        thread::sleep(end.saturating_duration_since(now).min(Duration::from_millis(1)));
+        if Instant::now() >= end {
+            return Err(FakeFailure::ProgressFull);
+        }
+    }
 }
 
 /// Runs a model after durable Submit admission, outside the storage writer.
