@@ -5,20 +5,16 @@ use yokai_types::{
     SubmitMessage,
 };
 
-#[derive(Clone, Default)]
+use crate::conversation::{Chunk, ConversationModel};
+
+#[derive(Default)]
 pub(crate) struct FakeModel {
     #[cfg(feature = "test-api")]
     pub test: Option<TestFake>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chunk {
-    pub index: usize,
-    pub text: String,
-}
-
-impl FakeModel {
-    pub(crate) fn run(
+impl ConversationModel for FakeModel {
+    fn run(
         &self,
         request: &SubmitMessage,
         assistant_id: MessageId,
@@ -38,7 +34,9 @@ impl FakeModel {
         }
         Some(self.produce(request, assistant_id, progress, deadline).unwrap_or_else(FakeOutcome::Failed))
     }
+}
 
+impl FakeModel {
     fn produce(
         &self,
         request: &SubmitMessage,

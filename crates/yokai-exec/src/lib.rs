@@ -6,10 +6,9 @@
 mod conversation;
 mod fake;
 pub use conversation::{
-    ClientError, ConversationClient, ConversationRuntime, DispatchStop, PendingCompletion, Stream,
-    StreamError, Submission,
+    Chunk, ClientError, ConversationClient, ConversationModel, ConversationRuntime, DispatchStop,
+    ModelOutcome, PendingCompletion, Stream, StreamError, Submission,
 };
-pub use fake::Chunk;
 #[cfg(windows)]
 pub mod local_runtime;
 

@@ -1,11 +1,17 @@
 //! Headless fake streaming, bounded shutdown and logical restart.
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::{
+    Arc, Barrier, mpsc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
-use yokai_exec::{ConversationClient, ConversationRuntime, Stream, StreamError, Submission, test_api::TestFake};
+use yokai_exec::{
+    Chunk, ConversationClient, ConversationModel, ConversationRuntime, ModelOutcome, Stream,
+    StreamError, Submission, test_api::TestFake,
+};
 use yokai_store as store;
-use yokai_types::{CommandId, ConversationDecision as Decision, ConversationEventKind as Event,
+use yokai_types::{AssistantResponse, CommandId, ConversationDecision as Decision, ConversationEventKind as Event,
     ConversationId, CreateConversation, FakeFailure, MAX_CHUNK_BYTES, MAX_RESPONSE_BYTES,
     MAX_USER_BYTES, MessageId, PROGRESS_CAPACITY, ReplayCursor, RunState, RunTicket, SubmitMessage};
 
@@ -113,6 +119,53 @@ fn duplicates_and_persistence() {
         Submission::Decision(Decision::Duplicate { run_id, state: RunState::Completed }) if run_id == ticket.run_id));
     assert_eq!(fake.invocations(), 1);
     reopened.close(deadline()).unwrap();
+    selected_model_persistence();
+}
+
+struct SelectedModel(Arc<AtomicUsize>);
+
+impl ConversationModel for SelectedModel {
+    fn run(
+        &self,
+        request: &SubmitMessage,
+        assistant_id: MessageId,
+        progress: &mpsc::SyncSender<Chunk>,
+        _deadline: Instant,
+    ) -> Option<ModelOutcome> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let text = format!("selected model: {}", request.text());
+        progress.try_send(Chunk { index: 0, text: text.clone() }).unwrap();
+        Some(ModelOutcome::Response(AssistantResponse::new(assistant_id, &text).unwrap()))
+    }
+}
+
+fn selected_model_persistence() {
+    let instance = instance("selected-model");
+    let root = instance.root().to_owned();
+    let cursor = ReplayCursor::start(instance.id(), id(1));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::with_model(instance, SelectedModel(Arc::clone(&calls)));
+    let client = runtime.handle();
+    create(&client, 1);
+    let request = request(1, 1, "hello");
+    let (ticket, stream) = streaming(client.submit_message(request.clone(), mid(2), deadline()).unwrap());
+    let progress = chunks(&stream.progress);
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].text, "selected model: hello");
+    assert_eq!(stream.completion.wait(deadline()).unwrap(), Decision::Completed { run_id: ticket.run_id });
+    runtime.close(deadline()).unwrap();
+
+    let mut reopened = ConversationRuntime::with_model(
+        store::open_instance(&root).unwrap(), SelectedModel(Arc::clone(&calls)),
+    );
+    let client = reopened.handle();
+    let page = client.replay_events(id(1), cursor, 20, deadline()).unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert!(matches!(&page.events[2].kind, Event::Completed(message) if message.id == mid(2) && message.text == progress[0].text));
+    assert!(matches!(client.submit_message(request, mid(2), deadline()).unwrap(),
+        Submission::Decision(Decision::Duplicate { run_id, state: RunState::Completed }) if run_id == ticket.run_id));
+    reopened.close(deadline()).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 fn terminal_failure(client: &ConversationClient, instance_id: yokai_types::InstanceId, ticket: RunTicket, expected: FakeFailure) {

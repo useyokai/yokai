@@ -1,4 +1,4 @@
-//! The Instance owner coordinates fake workers after confirmed durable admission.
+//! The Instance owner coordinates model workers after confirmed durable admission.
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
@@ -10,7 +10,28 @@ use yokai_types::{
     ReplayCursor, ReplayPage, RunTicket, SubmitMessage,
 };
 
-use crate::fake::{Chunk, FakeModel};
+use crate::fake::FakeModel;
+
+pub use yokai_types::FakeOutcome as ModelOutcome;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub index: usize,
+    pub text: String,
+}
+
+/// Runs a model after durable Submit admission, outside the storage writer.
+pub trait ConversationModel: Send + Sync {
+    /// Emit ordered, bounded UTF-8 chunks without waiting past the deadline.
+    /// Return a terminal outcome when known, or None if interrupted before one is known.
+    fn run(
+        &self,
+        request: &SubmitMessage,
+        assistant_id: MessageId,
+        progress: &mpsc::SyncSender<Chunk>,
+        deadline: Instant,
+    ) -> Option<ModelOutcome>;
+}
 
 pub struct ConversationRuntime {
     instance: Option<Instance>,
@@ -42,7 +63,7 @@ impl Dispatch {
 pub struct ConversationClient {
     store: StoreHandle,
     dispatch: Arc<Mutex<Dispatch>>,
-    model: FakeModel,
+    model: Arc<dyn ConversationModel>,
 }
 
 impl ConversationRuntime {
@@ -55,11 +76,12 @@ impl ConversationRuntime {
         Self::with_model(instance, FakeModel { test: Some(test) })
     }
 
-    fn with_model(instance: Instance, model: FakeModel) -> Self {
+    /// Use the selected model for newly admitted submissions.
+    pub fn with_model(instance: Instance, model: impl ConversationModel + 'static) -> Self {
         let client = ConversationClient {
             store: instance.store(),
             dispatch: Arc::new(Mutex::new(Dispatch::default())),
-            model,
+            model: Arc::new(model),
         };
         Self { instance: Some(instance), client, close_failed: false }
     }
@@ -85,7 +107,7 @@ impl ConversationRuntime {
         yokai_store::test_api::submit_message_fault(self.instance.as_ref().expect("test owner"), request, deadline, fault)?.wait(observation_deadline)
     }
 
-    /// Stop admission and join fake workers before closing the store. If a fake
+    /// Stop admission and join model workers before closing the store. If a
     /// worker misses the deadline, this owner retains the Instance for a later close.
     pub fn close(&mut self, deadline: Instant) -> Result<(), InstanceError> {
         if self.close_failed {
@@ -152,7 +174,7 @@ pub enum DispatchStop {
 pub enum Submission {
     Decision(Decision),
     Streaming { ticket: RunTicket, stream: Stream },
-    /// Durable acceptance is confirmed. The fake did not start; reopening will
+    /// Durable acceptance is confirmed. The model did not start; reopening will
     /// hold the run. A repeat of the command does not dispatch it.
     AcceptedWithoutDispatch { ticket: RunTicket, reason: DispatchStop },
 }
@@ -221,7 +243,7 @@ impl ConversationClient {
         drop(gate);
         Ok(match pending.wait(deadline)? {
             FakeAdmission::Accepted(worker) => self.start(worker, request, assistant_id, deadline),
-            // Duplicate and refusal decisions carry no authority to start a fake.
+            // Duplicate and refusal decisions carry no authority to start a model.
             FakeAdmission::Decision(decision) => Submission::Decision(decision),
         })
     }
@@ -248,8 +270,8 @@ impl ConversationClient {
 
         let (chunks, progress) = mpsc::sync_channel(PROGRESS_CAPACITY);
         let (terminal, completion) = mpsc::sync_channel(1);
-        let model = self.model.clone();
-        let worker = thread::Builder::new().name(format!("yokai-fake-{}", ticket.run_id)).spawn(move || {
+        let model = Arc::clone(&self.model);
+        let worker = thread::Builder::new().name(format!("yokai-model-{}", ticket.run_id)).spawn(move || {
             let outcome = model.run(&request, assistant_id, &chunks, deadline);
             drop(chunks);
             let Some(outcome) = outcome else { return; };
