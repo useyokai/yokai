@@ -4,7 +4,7 @@ use yokai_desktop_contract::*;
 use yokai_ipc::{Endpoint, Enrollment, Remote, Reply, Request, RunStatus};
 use yokai_platform::local_ipc::IoError;
 use crate::auth_diagnostics::{AuthJournal, AuthTicket};
-use crate::supervisor::windows::Supervisor;
+use crate::supervisor::windows::{DesktopRecovery, Supervisor};
 use crate::{first_run::Setup, commands::Action, intent::{Phase, Store}, projection::{self, BridgeState, OperationFacts, Replay, Response, Ticket}};
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -166,6 +166,11 @@ struct Worker {
     operation: OperationFacts,
 }
 
+enum RestartAction {
+    Launch(Endpoint),
+    Reconnect(Endpoint),
+}
+
 #[derive(Clone, Copy)]
 enum ConnectPurpose<'a> {
     RestoreConversation,
@@ -314,6 +319,14 @@ impl Worker {
             // An explicit shutdown may refresh the same authenticated runtime only.
             ConnectPurpose::Shutdown => self.authenticated_endpoint.clone().ok_or_else(Failure::transport)?,
         };
+        if let Some(supervisor) = &self.supervisor {
+            // The locator can be published before the recovery owner has authenticated it.
+            // Never compete for the new runtime's only IPC session during that handoff.
+            supervisor.wait_for_recovery_dispatch(input).map_err(|error| {
+                eprintln!("Cannot connect while independent recovery is unsettled: {error}");
+                Failure::transport()
+            })?;
+        }
         {
             let mut lease=self.claim_io()?;
             self.facts.lock().map_err(|_| Failure::transport())?
@@ -331,16 +344,16 @@ impl Worker {
         self.facts.lock().map_err(|_| Failure::transport())?
             .authentication.status_confirmed(auth).map_err(|_| Failure::transport())?;
         if matches!(purpose, ConnectPurpose::RestoreConversation | ConnectPurpose::Restart(_) | ConnectPurpose::TrayRefresh(_)) {
+            let connection = self.watch_runtime(&endpoint)?;
             self.publish(ticket, |state| {
                 state.connected = true;
-                state.view.connection = ConnectionState::Connected;
+                state.view.connection = connection;
                 state.view.epoch = Some(endpoint.epoch.runtime_epoch.to_string());
                 state.view.failure = None;
             })?;
             if self.store.as_ref().is_some_and(|store| store.value.conversation.is_some()) {
                 self.reconcile(ticket)?;
             }
-            self.watch_runtime(&endpoint)?;
             self.authenticated_endpoint = Some(endpoint);
         }
         Ok(())
@@ -352,10 +365,10 @@ impl Worker {
         if self.remote.is_some() {
             match self.exchange(Request::Status) {
                 Ok(Reply::Status { lifecycle, store }) if lifecycle == "running" && store == "running" => {
-                    self.watch_runtime(&endpoint)?;
+                    let connection = self.watch_runtime(&endpoint)?;
                     return self.publish(ticket, |state| {
                         state.connected = true;
-                        state.view.connection = ConnectionState::Connected;
+                        state.view.connection = connection;
                     });
                 }
                 Err(failure) if failure.can_refresh_shutdown_session() => self.open()?,
@@ -390,62 +403,88 @@ impl Worker {
         }
         self.store = Some(store);
         let epoch = prepared.endpoint.epoch.runtime_epoch.to_string();
-        self.watch_runtime(&prepared.endpoint)?;
+        let connection = self.watch_runtime(&prepared.endpoint)?;
         self.authenticated_endpoint = Some(prepared.endpoint);
         self.publish(ticket, |state| {
             state.has_runtime = true;
             state.connected = true;
             state.view.setup = None;
-            state.view.connection = ConnectionState::Connected;
+            state.view.connection = connection;
             state.view.epoch = Some(epoch);
             state.view.failure = None;
         })
     }
 
-    fn watch_runtime(&mut self, endpoint: &Endpoint) -> Result<(), Failure> {
+    fn watch_runtime(&mut self, endpoint: &Endpoint) -> Result<ConnectionState, Failure> {
         if let Some(((supervisor, input), remote)) = self.supervisor.as_mut()
             .zip(self.runtime.as_ref()).zip(self.remote.as_ref())
             && supervisor.enabled(input).map_err(|_| Failure::persistence())?
         {
-            supervisor.start_if_needed(input, endpoint).map_err(|error| {
+            let supervision_available = supervisor.start_if_needed(input, endpoint).map_err(|error| {
                 eprintln!("Cannot bootstrap the independent supervisor: {error}");
                 Failure::persistence()
             })?;
             supervisor.watch(remote.watch_process().map_err(|_| Failure::transport())?, endpoint.clone());
+            if !supervision_available {
+                return Ok(ConnectionState::SupervisionUnavailable);
+            }
         }
-        Ok(())
+        Ok(ConnectionState::Connected)
     }
 
-    fn restart_if_due(&mut self) -> Option<(Endpoint, Ticket)> {
+    fn restart_if_due(&mut self) -> Option<(RestartAction, Ticket)> {
         let supervisor = self.supervisor.as_mut()?;
+        let input = self.runtime.as_ref()?;
         let mut state = self.shared.0.lock().ok()?;
         if !state.idle() || state.queued.is_some() {
             return None;
         }
         let now = Instant::now();
-        match supervisor.observe_exit(now) {
-            Ok(true) => {
+        let observed = supervisor.observe_desktop_exit(now).and_then(|exited| {
+            exited.then(|| supervisor.desktop_waiting()).transpose()
+        });
+        match observed {
+            Ok(Some(waiting)) => {
                 self.remote = None;
                 self.authenticated_endpoint = None;
                 state.confirm_runtime_stopped();
-                state.restart_waiting = supervisor.waiting();
-                if state.restart_waiting {
+                state.restart_waiting = waiting;
+                if waiting {
                     state.view.connection = ConnectionState::Connecting;
                 }
                 let _ = state.bump();
             }
-            Ok(false) => {}
+            Ok(None) => (),
             Err(error) => {
                 eprintln!("Cannot confirm the runtime process exit: {error}");
                 supervisor.disable();
                 return None;
             }
         }
-        let endpoint = supervisor.take(now)?;
+        if !state.restart_waiting {
+            return None;
+        }
+        let action = match supervisor.desktop_recovery(input) {
+            Ok(Some(DesktopRecovery::Waiting)) => return None,
+            Ok(Some(DesktopRecovery::Stopped)) => {
+                state.confirm_independent_stopped();
+                let _ = state.bump();
+                return None;
+            }
+            Ok(Some(DesktopRecovery::Reconnect(endpoint))) => RestartAction::Reconnect(endpoint),
+            Ok(None) => RestartAction::Launch(supervisor.take(now)?),
+            Err(error) => {
+                eprintln!("Cannot confirm the independent recovery outcome: {error}");
+                supervisor.disable();
+                state.restart_waiting = false;
+                state.fail(FailureKind::Persistence, WriteCertainty::NoMutation, false);
+                return None;
+            }
+        };
         state.restart_waiting = false;
         let ticket = state.reserve(Action::Connect).ok()?;
         state.queued.take();
-        Some((endpoint, ticket))
+        Some((action, ticket))
     }
 
     fn restart(&mut self, previous: &Endpoint, ticket: &mut Ticket) -> Result<(), Failure> {
@@ -638,7 +677,8 @@ impl Worker {
                 Action::CreateInstance => self.finish_setup(true, &mut ticket),
                 Action::CheckSetup => self.finish_setup(false, &mut ticket),
                 Action::Connect => match restart {
-                    Some(previous) => self.restart(&previous, &mut ticket),
+                    Some(RestartAction::Launch(previous)) => self.restart(&previous, &mut ticket),
+                    Some(RestartAction::Reconnect(endpoint)) => self.connect(&mut ticket, ConnectPurpose::Restart(&endpoint)),
                     None => self.connect(&mut ticket, ConnectPurpose::RestoreConversation),
                 },
                 Action::TrayRefresh => self.restore_from_tray(&mut ticket),
