@@ -562,7 +562,7 @@ impl Worker {
     }
     fn shutdown(&mut self, ticket: &mut Ticket) -> Result<(), Failure> {
         if let Some((supervisor, input)) = self.supervisor.as_mut().zip(self.runtime.as_ref()) {
-            supervisor.stop(input).map_err(|_| Failure::persistence())?;
+            supervisor.stop(input, self.authenticated_endpoint.as_ref()).map_err(|_| Failure::persistence())?;
             if supervisor.peer_exited().map_err(|_| Failure::transport())?
                 || self.authenticated_endpoint.is_none() && self.remote.is_none()
             {

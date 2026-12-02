@@ -36,6 +36,24 @@ struct LaunchRecord {
     runtime_sha256: String,
 }
 
+pub(crate) fn verify_initial_runtime(
+    attempt: &Path, runtime: &RuntimeInput, endpoint: &Endpoint,
+) -> io::Result<()> {
+    let path = attempt.join("launch.json");
+    intent::ordinary(&path, false).map_err(io::Error::other)?;
+    let launch: LaunchRecord = read_control(&path)?;
+    if launch.pid != endpoint.pid || launch.creation_time != endpoint.creation_time
+        || launch.runtime_image != runtime.enrollment.peer_image
+        || launch.runtime_sha256 != runtime.enrollment.peer_sha256
+        || endpoint.epoch.version != VERSION
+        || endpoint.epoch.runtime_epoch != 1
+        || endpoint.epoch.instance != runtime.enrollment.instance
+    {
+        return Err(io::Error::other("Enrollment does not match the initial runtime launch."));
+    }
+    Ok(())
+}
+
 pub(crate) struct Prepared {
     pub(crate) endpoint: Endpoint,
     pub(crate) runtime: RuntimeInput,

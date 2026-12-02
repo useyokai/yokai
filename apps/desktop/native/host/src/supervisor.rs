@@ -36,7 +36,7 @@ impl RestartBudget {
 pub(crate) mod windows {
     use super::RestartBudget;
     use std::{
-        fs::OpenOptions,
+        fs::{self, OpenOptions},
         io,
         os::windows::process::CommandExt,
         path::{Path, PathBuf},
@@ -44,10 +44,46 @@ pub(crate) mod windows {
         thread,
         time::{Duration, Instant},
     };
-    use yokai_ipc::{Endpoint, Enrollment, VERSION, read_control};
-    use yokai_platform::local_ipc::{ImagePin, Peer, ProcessIdentity};
+    use yokai_ipc::{Endpoint, Enrollment, Remote, Reply, Request, VERSION, read_control};
+    use yokai_platform::{
+        InstanceLock,
+        local_ipc::{ImagePin, IoError, Peer, ProcessIdentity},
+    };
 
-    use crate::{connection::RuntimeInput, first_run, intent};
+    use crate::{connection::RuntimeInput, first_run, intent, lifecycle::Launch};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    pub(crate) fn run_independent() -> Result<()> {
+        use windows::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
+        };
+
+        // Resolve the enrolled Windows user's path without accepting a directory from the caller.
+        let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG(0), None) }?;
+        let folder = unsafe { raw.to_string() };
+        unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+        let app_data = PathBuf::from(folder?).join("com.useyokai.desktop");
+        intent::ordinary(&app_data.join("enrollment.json"), false)?;
+        let input = Launch::from_app_data(&app_data)?.runtime.ok_or("Desktop enrollment is absent.")?;
+
+        let mut supervisor = Supervisor::new(&app_data);
+        let (_owner, initial) = supervisor.claim_independent(&input)?;
+        supervisor.run_owned(&input, initial)
+    }
+
+    fn retain_uncertain(reason: &str) -> ! {
+        eprintln!("STOP | {reason} Preserve the supervisor and its resources.");
+        loop { thread::park(); }
+    }
+
+    fn confirm<T>(result: std::result::Result<T, IoError>) -> std::result::Result<T, IoError> {
+        if matches!(result, Err(IoError::PendingRetained)) {
+            retain_uncertain("Supervisor IPC completion is uncertain.");
+        }
+        result
+    }
 
     pub(crate) struct Supervisor {
         attempt: PathBuf,
@@ -115,13 +151,111 @@ pub(crate) mod windows {
             self.pending = None;
         }
 
-        pub(crate) fn stop(&mut self, input: &RuntimeInput) -> io::Result<()> {
+        fn dispatch_lock(&self) -> io::Result<InstanceLock> {
+            intent::ordinary(&self.attempt, true).map_err(io::Error::other)?;
+            let path = self.attempt.join("supervisor-dispatch.guard");
+            if first_run::missing(&path)? {
+                match InstanceLock::create_and_lock(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                    result => return result,
+                }
+            }
+            intent::ordinary(&path, false).map_err(io::Error::other)?;
+            InstanceLock::open_and_lock(&path)
+        }
+
+        fn owner_path(&self) -> PathBuf {
+            self.attempt.join("supervisor-independent.guard")
+        }
+
+        fn independent(&self) -> io::Result<bool> {
+            let path = self.owner_path();
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    intent::ordinary(&path, false).map_err(io::Error::other)?;
+                    Ok(true)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn endpoint(&self, input: &RuntimeInput) -> io::Result<Endpoint> {
+            let path = input.control.join("endpoint.json");
+            intent::ordinary(&path, false).map_err(io::Error::other)?;
+            read_control(&path)
+        }
+
+        fn claim_independent(&mut self, input: &RuntimeInput) -> Result<(InstanceLock, Endpoint)> {
+            let _dispatch = self.dispatch_lock()?;
+            if !self.enabled(input)? || self.independent()? {
+                return Err("Independent supervision requires a fresh managed Instance and an unused claim.".into());
+            }
+            let endpoint = self.endpoint(input)?;
+            first_run::verify_initial_runtime(&self.attempt, input, &endpoint)?;
+            let desktop = std::env::current_exe()?;
+            if input.enrollment.peer_image != desktop.with_file_name("yokai-runtime.exe")
+                || option_env!("YOKAI_RUNTIME_SHA256") != Some(input.enrollment.peer_sha256.as_str())
+            {
+                return Err("The saved enrollment does not use the pinned companion runtime.".into());
+            }
+            let pin = ImagePin::open(&input.enrollment.peer_image, &input.enrollment.peer_sha256)?;
+            let identity = ProcessIdentity { pid: endpoint.pid, creation_time: endpoint.creation_time };
+            let peer = Peer::watch_verified(identity, &pin)?;
+            let owner = InstanceLock::create_and_lock(&self.owner_path())?;
+            self.watch(peer, endpoint.clone());
+            Ok((owner, endpoint))
+        }
+
+        fn run_owned(&mut self, input: &RuntimeInput, initial: Endpoint) -> Result<()> {
+            println!("SUPERVISOR Watching {} {} {}", initial.epoch.runtime_epoch, initial.pid, initial.creation_time);
+            while self.enabled(input)? {
+                let now = Instant::now();
+                if self.observe_exit(now)? && self.budget.attempts != 0 {
+                    return Err("Supervisor restart budget exhausted.".into());
+                }
+                if let Some(previous) = self.take(now) {
+                    let _dispatch = self.dispatch_lock()?;
+                    if !self.enabled(input)? {
+                        break;
+                    }
+                    let next = self.restart_locked(input, &previous, true)?;
+                    let mut remote = confirm(Remote::connect(&next, &input.enrollment))?;
+                    let request = confirm(remote.send(Request::Status))?;
+                    let reply = confirm(remote.receive(Instant::now() + Duration::from_secs(3)))?;
+                    if reply.request != request
+                        || !matches!(reply.body, Reply::Status { lifecycle, store } if lifecycle == "running" && store == "running")
+                    {
+                        return Err("Replacement runtime did not confirm Running.".into());
+                    }
+                    self.watch(remote.watch_process()?, next.clone());
+                    drop(remote);
+                    println!("SUPERVISOR Recovered {} {} {}", next.epoch.runtime_epoch, next.pid, next.creation_time);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            println!("SUPERVISOR Stopped");
+            Ok(())
+        }
+
+        pub(crate) fn stop(
+            &mut self, input: &RuntimeInput, authenticated: Option<&Endpoint>,
+        ) -> io::Result<()> {
             self.budget.stop();
             if !self.manages(input) {
                 return Ok(());
             }
-            intent::ordinary(&self.attempt, true).map_err(io::Error::other)?;
+            let _dispatch = self.dispatch_lock()?;
             let path = self.stop_path();
+            if self.independent()? && first_run::missing(&path)? {
+                let current = self.endpoint(input)?;
+                if !authenticated.is_some_and(|old| {
+                    old.pid == current.pid && old.creation_time == current.creation_time
+                        && old.epoch == current.epoch
+                }) {
+                    return Err(io::Error::other("Reconnect to the current runtime before stopping it."));
+                }
+            }
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => file.sync_all(),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -139,7 +273,17 @@ pub(crate) mod windows {
             &self,
             input: &RuntimeInput,
             previous: &Endpoint,
-        ) -> Result<Endpoint, Box<dyn std::error::Error>> {
+        ) -> Result<Endpoint> {
+            let _dispatch = self.dispatch_lock()?;
+            if self.independent()? {
+                return Err("The independent supervisor owns restart. Reconnect after it completes.".into());
+            }
+            self.restart_locked(input, previous, false)
+        }
+
+        fn restart_locked(
+            &self, input: &RuntimeInput, previous: &Endpoint, retain_child: bool,
+        ) -> Result<Endpoint> {
             if !self.enabled(input)? || previous.epoch.instance != input.enrollment.instance {
                 return Err("Instance is not eligible for automatic restart.".into());
             }
@@ -187,26 +331,32 @@ pub(crate) mod windows {
                 .stdout(first_run::create_file(&self.attempt.join(format!("runtime-epoch-{next_epoch}.stdout.log")))?)
                 .stderr(first_run::create_file(&self.attempt.join(format!("runtime-epoch-{next_epoch}.stderr.log")))?)
                 .spawn()?;
-            let identity = ProcessIdentity::from_child(&child)?;
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                if child.try_wait()?.is_some() {
-                    return Err("Replacement runtime exited during startup.".into());
-                }
-                intent::ordinary(&locator, false)?;
-                let endpoint: Endpoint = read_control(&locator)?;
-                if endpoint.epoch != previous.epoch {
-                    if endpoint.pid != identity.pid || endpoint.creation_time != identity.creation_time
-                        || endpoint.epoch.version != VERSION || endpoint.epoch.runtime_epoch != next_epoch
-                        || endpoint.epoch.instance != previous.epoch.instance
-                    {
-                        return Err("Replacement endpoint identity differs.".into());
+            let result = (|| -> Result<Endpoint> {
+                let identity = ProcessIdentity::from_child(&child)?;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    if child.try_wait()?.is_some() {
+                        return Err("Replacement runtime exited during startup.".into());
                     }
-                    return Ok(endpoint);
+                    intent::ordinary(&locator, false)?;
+                    let endpoint: Endpoint = read_control(&locator)?;
+                    if endpoint.epoch != previous.epoch {
+                        if endpoint.pid != identity.pid || endpoint.creation_time != identity.creation_time
+                            || endpoint.epoch.version != VERSION || endpoint.epoch.runtime_epoch != next_epoch
+                            || endpoint.epoch.instance != previous.epoch.instance
+                        {
+                            return Err("Replacement endpoint identity differs.".into());
+                        }
+                        return Ok(endpoint);
+                    }
+                    thread::sleep(Duration::from_millis(25));
                 }
-                thread::sleep(Duration::from_millis(25));
+                Err("Replacement runtime endpoint was not confirmed.".into())
+            })();
+            if retain_child && result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+                retain_uncertain("Replacement runtime ownership is unconfirmed.");
             }
-            Err("Replacement runtime endpoint was not confirmed.".into())
+            result
         }
     }
 }
