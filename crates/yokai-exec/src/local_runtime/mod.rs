@@ -187,7 +187,7 @@ impl<'a> Session<'a> {
 
     fn serve_inner(&mut self, client: &ConversationClient, relays: &mut Relays,
                    reader: &ingress::Ingress<'_, '_>, draining: bool, _owner: &ConversationRuntime) -> Result<(u64, Instant), IoError> {
-        let idle_duration = Duration::from_secs(30);
+        let idle_duration = Duration::from_secs(60);
         #[cfg(feature = "test-api")]
         let idle_duration = if test_api::mode("backpressure") { Duration::from_millis(300) } else { idle_duration };
         let mut idle = Instant::now() + idle_duration;
