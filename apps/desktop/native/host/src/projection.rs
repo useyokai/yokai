@@ -166,8 +166,10 @@ impl BridgeState {
     }
 
     fn can_shutdown(&self) -> bool {
+        // A held turn is durable and its restoration record survives shutdown.
         self.native_ready && !self.busy && self.response.is_none() && !self.closing
-            && !self.fatal && !self.quit_pending && self.view.pending.is_none()
+            && !self.fatal && !self.quit_pending
+            && self.view.pending.as_ref().is_none_or(|intent| matches!(intent.phase, IntentPhase::Held))
     }
 
     /// Returns whether the existing worker needs to be woken for Shutdown.
