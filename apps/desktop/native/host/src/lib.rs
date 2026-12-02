@@ -18,7 +18,11 @@ pub fn run() -> Result<i32, String> {
     use tauri::menu::{Menu, MenuItem, Submenu};
     use tauri::tray::TrayIconBuilder;
 
-    if std::env::args_os().nth(1).is_some() {
+    let mut arguments = std::env::args_os().skip(1);
+    if let Some(mode) = arguments.next() {
+        if mode == "--supervise" && arguments.next().is_none() {
+            return supervisor::windows::run_independent().map(|()| 0).map_err(|error| error.to_string());
+        }
         return Err("Launch Yokai using its saved desktop enrollment.".into());
     }
     if std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")) {

@@ -25,4 +25,4 @@ tauri-build = { version = "=2.7.4", default-features = false, features = ["confi
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = { version = "=0.39.1", default-features = false }
-windows = { version = "=0.62.2", default-features = false, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", default-features = false, features = ["Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

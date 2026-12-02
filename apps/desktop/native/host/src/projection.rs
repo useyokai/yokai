@@ -55,6 +55,7 @@ pub struct BridgeState {
     quit_pending: bool,
     reconnecting: bool,
     pub(crate) restart_waiting: bool,
+    independent_stop_required: bool,
     tray_refresh_pending: bool,
 }
 
@@ -63,7 +64,7 @@ impl BridgeState {
         Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
             availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
                 create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, reconnecting: false, restart_waiting: false, tray_refresh_pending: false }
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, reconnecting: false, restart_waiting: false, independent_stop_required: false, tray_refresh_pending: false }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -112,7 +113,8 @@ impl BridgeState {
 
     pub fn availability(&self) -> Availability {
         let idle = self.idle();
-        let runtime_idle = idle && self.has_runtime && !self.restart_waiting && !self.tray_refresh_pending;
+        let runtime_idle = idle && self.has_runtime && !self.restart_waiting && !self.independent_stop_required
+            && !self.tray_refresh_pending;
         Availability {
             create_instance: idle && self.view.setup == Some(SetupState::Ready),
             check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
@@ -141,7 +143,8 @@ impl BridgeState {
             Action::Reconcile => allowed.reconcile, Action::SaveDraft(_) => allowed.save_draft,
             Action::CreateInstance => allowed.create_instance,
             Action::CheckSetup => allowed.check_setup,
-            Action::Shutdown => (self.connected || self.restart_waiting) && self.can_shutdown(),
+            Action::Shutdown => (self.connected || self.restart_waiting || self.independent_stop_required)
+                && self.can_shutdown(),
             Action::Snapshot => false,
         };
         if !eligible || self.queued.is_some() { return Err("Action is not currently available.".into()); }
@@ -177,7 +180,8 @@ impl BridgeState {
             self.quit_pending = true;
             return Ok(false);
         }
-        let already_stopped = matches!(self.view.connection, ConnectionState::RuntimeStopped);
+        let already_stopped = matches!(self.view.connection, ConnectionState::RuntimeStopped)
+            && !self.independent_stop_required;
         if (already_stopped || self.view.setup == Some(SetupState::Ready)) && self.can_shutdown() {
             self.quit_pending = true;
             return Ok(false);
@@ -206,6 +210,7 @@ impl BridgeState {
             return false;
         }
         let confirmed_quit = self.quit_pending && !self.busy
+            && !self.independent_stop_required
             && (matches!(self.view.connection, ConnectionState::RuntimeStopped)
                 || self.view.setup == Some(SetupState::Ready));
         // A concurrent window close must let an admitted shutdown settle.
@@ -216,8 +221,14 @@ impl BridgeState {
         true
     }
 
+    pub(crate) fn confirm_independent_stopped(&mut self) {
+        self.confirm_runtime_stopped();
+        self.independent_stop_required = true;
+    }
+
     pub fn confirm_runtime_stopped(&mut self) {
         self.restart_waiting = false;
+        self.independent_stop_required = false;
         self.tray_refresh_pending = false;
         self.connected = false;
         self.view.connection = ConnectionState::RuntimeStopped;
@@ -367,6 +378,20 @@ mod tray_refresh_tests {
         state.queued.take();
         state.busy = false;
         assert!(!state.snapshot().unwrap().availability.submit);
+    }
+
+    #[test]
+    fn exhausted_supervision_queues_durable_stop_before_quit() {
+        let mut state = BridgeState::new(true, String::new(), None);
+        state.native_ready = true;
+        state.confirm_independent_stopped();
+        assert!(matches!(state.snapshot().unwrap().connection, ConnectionState::RuntimeStopped));
+        assert!(state.request_quit().unwrap());
+        assert!(matches!(state.queued.take(), Some(Action::Shutdown)));
+        assert!(!state.begin_window_close(true));
+        state.confirm_runtime_stopped();
+        state.busy = false;
+        assert!(state.begin_window_close(true));
     }
 
     #[test]

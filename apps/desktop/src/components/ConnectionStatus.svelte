@@ -27,6 +27,7 @@ const labels: Record<ConnectionState, string> = {
   disconnected: 'Disconnected · Runtime work may continue',
   connecting: 'Connecting',
   connected: 'Connected',
+  supervision_unavailable: 'Connected · Supervision unavailable',
   runtime_stopped: 'Runtime stopped',
   blocked: 'Connection blocked',
 };
@@ -44,6 +45,7 @@ const failure = $derived(failureText(snapshot));
 const tone = $derived(
   degraded ||
     snapshot?.connection === 'blocked' ||
+  snapshot?.connection === 'supervision_unavailable' ||
     snapshot?.connection === 'disconnected'
     ? 'attention'
     : snapshot?.connection === 'connected'

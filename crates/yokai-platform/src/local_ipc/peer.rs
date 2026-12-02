@@ -201,6 +201,11 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// Open a query-and-wait handle for a process with an independently pinned identity and image.
+    pub fn watch_verified(expected: ProcessIdentity, image: &ImagePin) -> io::Result<Self> {
+        Self::check(expected.pid, Some(expected), image)
+    }
+
     pub(crate) fn check(pid: u32, expected: Option<ProcessIdentity>, image: &ImagePin) -> io::Result<Self> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
