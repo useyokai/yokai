@@ -22,6 +22,13 @@ window is hidden. After recovery, Yokai reconnects to the same Instance.
 connected and Yokai could not verify the record needed to replace its
 supervisor.
 
+For the opt-in Ollama development build, build the companion runtime with
+the `ollama-desktop` feature and set `YOKAI_OLLAMA_MODEL` to the exact local
+model tag during that build. Pin and ship that runtime as the desktop's
+companion. It uses a trusted, local-only Ollama server at
+`127.0.0.1:11434` for each submitted message. A provider failure surfaces
+as a failed turn. Ordinary builds continue to use the deterministic fake.
+
 Choose **File > Shut down runtime** to stop the runtime. Yokai checks the
 connection and can refresh an expired session on the same runtime. Use
 **Quit Yokai** to exit after the app shows **Runtime stopped**. **Runtime

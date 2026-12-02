@@ -29,6 +29,7 @@ yokai-testsupport.workspace = true
 
 [features]
 ollama = ["dep:serde", "dep:serde_json", "dep:ureq"]
+ollama-desktop = ["ollama"]
 test-api = ["yokai-store/test-api", "yokai-ipc/test-api", "yokai-platform/test-api"]
 
 [[bin]]
