@@ -221,7 +221,7 @@ pub(crate) fn create_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-fn write_record(path: &Path, record: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn write_record(path: &Path, record: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = encode(record, yokai_ipc::CONTROL_MAX)?;
     let mut file = create_file(path)?;
     file.write_all(&bytes)?;

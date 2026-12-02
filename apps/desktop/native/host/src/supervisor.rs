@@ -47,12 +47,13 @@ pub(crate) mod windows {
     use yokai_ipc::{Endpoint, Enrollment, Remote, Reply, Request, VERSION, read_control};
     use yokai_platform::{
         InstanceLock,
-        local_ipc::{ImagePin, IoError, Peer, ProcessIdentity},
+        local_ipc::{ImagePin, IoError, Peer, ProcessIdentity, publish_new_file},
     };
 
     use crate::{connection::RuntimeInput, first_run, intent, lifecycle::Launch};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const RECOVERED_ENDPOINT: &str = "supervisor-recovered-epoch-2.json";
 
     pub(crate) fn run_independent() -> Result<()> {
         use windows::Win32::{
@@ -95,6 +96,52 @@ pub(crate) mod windows {
             assert!(owner_busy(&io::Error::from(io::ErrorKind::WouldBlock)));
             assert!(!owner_busy(&io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32)));
             assert!(!owner_busy(&io::Error::from(io::ErrorKind::NotFound)));
+        }
+    }
+
+    #[cfg(test)]
+    mod adoption_tests {
+        use super::*;
+        use yokai_ipc::Epoch;
+
+        #[test]
+        fn recovered_epoch_uses_the_already_spent_restart() {
+            let test_root = PathBuf::from(std::env::var_os("YOKAI_HOST_TEST_ROOT").unwrap())
+                .join(yokai_ipc::nonce().unwrap());
+            let supervisor = Supervisor::new(&test_root);
+            let input = RuntimeInput {
+                control: supervisor.attempt.join("control"),
+                enrollment: Enrollment {
+                    peer_image: test_root.join("yokai-runtime.exe"),
+                    peer_sha256: "a".repeat(64),
+                    instance: "14dd6a35-4d73-f5fa-ff21-723800356c11".into(),
+                },
+            };
+            fs::create_dir_all(&input.control).unwrap();
+            let endpoint = Endpoint {
+                epoch: Epoch {
+                    version: VERSION,
+                    instance: input.enrollment.instance.clone(),
+                    runtime_epoch: 2,
+                    nonce: "c".repeat(32),
+                },
+                pid: 17,
+                creation_time: 123,
+                build: "synthetic".into(),
+            };
+
+            let record = supervisor.attempt.join(RECOVERED_ENDPOINT);
+            assert_eq!(supervisor.adoption_restart_count(&input, &endpoint, true).unwrap(), None);
+            fs::write(&record, yokai_ipc::encode(&endpoint, yokai_ipc::CONTROL_MAX).unwrap()).unwrap();
+            assert_eq!(supervisor.adoption_restart_count(&input, &endpoint, true).unwrap(), Some(1));
+            assert_eq!(supervisor.adoption_restart_count(&input, &endpoint, false).unwrap(), None);
+
+            let mut different = endpoint.clone();
+            different.epoch.nonce = "d".repeat(32);
+            assert!(supervisor.adoption_restart_count(&input, &different, true).is_err());
+            different = endpoint.clone();
+            different.creation_time += 1;
+            assert!(supervisor.adoption_restart_count(&input, &different, true).is_err());
         }
     }
 
@@ -213,8 +260,46 @@ pub(crate) mod windows {
             read_control(&path)
         }
 
+        fn adoption_restart_count(
+            &self,
+            input: &RuntimeInput,
+            endpoint: &Endpoint,
+            independent: bool,
+        ) -> io::Result<Option<usize>> {
+            match endpoint.epoch.runtime_epoch {
+                1 => {
+                    first_run::verify_initial_runtime(&self.attempt, input, endpoint)?;
+                    Ok(Some(0))
+                }
+                2 if independent => {
+                    let path = self.attempt.join(RECOVERED_ENDPOINT);
+                    if first_run::missing(&path)? {
+                        return Ok(None);
+                    }
+                    intent::ordinary(&path, false).map_err(io::Error::other)?;
+                    let recovered: Endpoint = read_control(&path)?;
+                    if endpoint.epoch.version != VERSION || endpoint.epoch.instance != input.enrollment.instance
+                        || recovered.epoch != endpoint.epoch || recovered.pid != endpoint.pid
+                        || recovered.creation_time != endpoint.creation_time || recovered.build != endpoint.build
+                    {
+                        return Err(io::Error::other("The recovered endpoint differs from the admitted runtime."));
+                    }
+                    // The independent supervisor publishes this record after its one restart.
+                    Ok(Some(1))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn publish_recovered_endpoint(&self, endpoint: &Endpoint) -> Result<()> {
+            let temporary = self.attempt.join("supervisor-recovered-epoch-2.tmp");
+            first_run::write_record(&temporary, endpoint)?;
+            publish_new_file(&temporary, &self.attempt.join(RECOVERED_ENDPOINT))?;
+            Ok(())
+        }
+
         pub(crate) fn start_if_needed(&mut self, input: &RuntimeInput, endpoint: &Endpoint) -> Result<()> {
-            if !self.enabled(input)? || endpoint.epoch.runtime_epoch != 1 {
+            if !self.enabled(input)? || !matches!(endpoint.epoch.runtime_epoch, 1 | 2) {
                 return Ok(());
             }
             if let Some(child) = &mut self.launched
@@ -230,14 +315,17 @@ pub(crate) mod windows {
                 if !self.enabled(input)? {
                     return Ok(());
                 }
-                if self.independent()? {
+                let independent = self.independent()?;
+                if independent {
                     match InstanceLock::open_and_lock(&self.owner_path()) {
                         Ok(vacant) => drop(vacant),
                         Err(error) if owner_busy(&error) => return Ok(()),
                         Err(error) => return Err(error.into()),
                     }
                 }
-                first_run::verify_initial_runtime(&self.attempt, input, endpoint)?;
+                if self.adoption_restart_count(input, endpoint, independent)?.is_none() {
+                    return Ok(());
+                }
             }
             // The child acquires the dispatch guard itself before claiming the
             // lease. Never hold the guard across this launch.
@@ -260,7 +348,9 @@ pub(crate) mod windows {
                 return Err("Independent supervision requires a running managed Instance.".into());
             }
             let endpoint = self.endpoint(input)?;
-            first_run::verify_initial_runtime(&self.attempt, input, &endpoint)?;
+            let independent = self.independent()?;
+            let restart_count = self.adoption_restart_count(input, &endpoint, independent)?
+                .ok_or("The runtime has no verified supervisor adoption record.")?;
             let desktop = std::env::current_exe()?;
             if input.enrollment.peer_image != desktop.with_file_name("yokai-runtime.exe")
                 || option_env!("YOKAI_RUNTIME_SHA256") != Some(input.enrollment.peer_sha256.as_str())
@@ -270,11 +360,12 @@ pub(crate) mod windows {
             let pin = ImagePin::open(&input.enrollment.peer_image, &input.enrollment.peer_sha256)?;
             let identity = ProcessIdentity { pid: endpoint.pid, creation_time: endpoint.creation_time };
             let peer = Peer::watch_verified(identity, &pin)?;
-            let owner = if self.independent()? {
+            let owner = if independent {
                 InstanceLock::open_and_lock(&self.owner_path())?
             } else {
                 InstanceLock::create_and_lock(&self.owner_path())?
             };
+            self.budget.attempts = restart_count;
             self.watch(peer, endpoint.clone());
             Ok((owner, endpoint))
         }
@@ -284,6 +375,7 @@ pub(crate) mod windows {
                 "SUPERVISOR Watching {} {} {} {}",
                 initial.epoch.runtime_epoch, initial.pid, initial.creation_time, std::process::id(),
             );
+            println!("SUPERVISOR Restart attempts spent {}", self.budget.attempts);
             while self.enabled(input)? {
                 let now = Instant::now();
                 if self.observe_exit(now)? && self.budget.attempts != 0 {
@@ -305,7 +397,12 @@ pub(crate) mod windows {
                     }
                     self.watch(remote.watch_process()?, next.clone());
                     drop(remote);
-                    println!("SUPERVISOR Recovered {} {} {}", next.epoch.runtime_epoch, next.pid, next.creation_time);
+                    match self.publish_recovered_endpoint(&next) {
+                        Ok(()) => println!(
+                            "SUPERVISOR Recovered {} {} {}", next.epoch.runtime_epoch, next.pid, next.creation_time,
+                        ),
+                        Err(error) => eprintln!("Supervisor could not record the recovered runtime: {error}"),
+                    }
                 }
                 thread::sleep(Duration::from_millis(100));
             }
