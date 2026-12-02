@@ -233,6 +233,8 @@ pub(crate) mod windows {
                 Some(DesktopRecovery::Reconnect(current)) => assert!(same_runtime(&current, &endpoint)),
                 _ => panic!("The settled epoch 2 endpoint was not eligible for reconnect."),
             }
+            let settled = supervisor.settled_recovery_endpoint(&input).unwrap().unwrap();
+            assert!(same_runtime(&settled, &endpoint));
             assert_eq!(supervisor.budget.attempts, 0);
         }
 
@@ -408,15 +410,15 @@ pub(crate) mod windows {
             }
         }
 
-        pub(crate) fn wait_for_recovery_dispatch(&self, input: &RuntimeInput) -> io::Result<()> {
+        pub(crate) fn settled_recovery_endpoint(&self, input: &RuntimeInput) -> io::Result<Option<Endpoint>> {
             if !self.manages(input) || !self.independent()? {
-                return Ok(());
+                return Ok(None);
             }
             // Let the existing runtime startup, authentication, and Status bounds settle.
             let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
-                if self.try_dispatch()?.is_some() {
-                    return Ok(());
+                if let Some(_dispatch) = self.try_dispatch()? {
+                    return self.endpoint(input).map(Some);
                 }
                 thread::sleep(Duration::from_millis(25));
             }

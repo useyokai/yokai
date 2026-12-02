@@ -319,14 +319,21 @@ impl Worker {
             // An explicit shutdown may refresh the same authenticated runtime only.
             ConnectPurpose::Shutdown => self.authenticated_endpoint.clone().ok_or_else(Failure::transport)?,
         };
-        if let Some(supervisor) = &self.supervisor {
-            // The locator can be published before the recovery owner has authenticated it.
-            // Never compete for the new runtime's only IPC session during that handoff.
-            supervisor.wait_for_recovery_dispatch(input).map_err(|error| {
+        // The recovery owner can publish the locator before authenticating the new peer.
+        // Wait for that handoff, and resolve a normal reconnect against the settled locator.
+        let current = if let Some(supervisor) = &self.supervisor {
+            supervisor.settled_recovery_endpoint(input).map_err(|error| {
                 eprintln!("Cannot connect while independent recovery is unsettled: {error}");
                 Failure::transport()
-            })?;
-        }
+            })?
+        } else {
+            None
+        };
+        let endpoint = if matches!(purpose, ConnectPurpose::RestoreConversation) {
+            current.unwrap_or(endpoint)
+        } else {
+            endpoint
+        };
         {
             let mut lease=self.claim_io()?;
             self.facts.lock().map_err(|_| Failure::transport())?
