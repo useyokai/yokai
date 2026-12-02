@@ -25,8 +25,8 @@ Compatibility across revisions is unguaranteed. Use disposable test data.
   explicit shutdown and reopen.
 - A Windows desktop client for one local Instance. Close the window to hide
   Yokai in the tray, or quit to request and confirm runtime shutdown. For an
-  Instance created by Yokai, the desktop can restart the runtime while the
-  app is in the tray. [Desktop guide](apps/desktop/README.md)
+  newly created Instance, a headless per-user supervisor can recover the
+  runtime after a confirmed process exit. [Desktop guide](apps/desktop/README.md)
 
 See the [headless demonstration](docs/m1-conversation-core.md), the
 [Windows runtime guide](docs/m1-local-runtime.md) and the
@@ -46,7 +46,6 @@ and the [runtime validation boundary](docs/m1-local-runtime.md#validation-bounda
 
 ## Planned
 
-- Runtime supervision independent of the desktop process.
 - Real model adapters and credential management.
 
 ## Workspace layout

@@ -15,9 +15,12 @@ message box has focus. Choose **Open Yokai** from the tray to return to your
 conversation. Yokai checks the connection before enabling **Send** and
 reconnects if the idle session expired.
 
-For an Instance created with **New Instance**, Yokai can restart the runtime
-up to twice per desktop session after a confirmed process exit, including
-while the window is hidden.
+For an Instance created with **New Instance**, a headless supervisor can
+restart the runtime once after a confirmed process exit, including while the
+window is hidden. After recovery, Yokai reconnects to the same Instance.
+**Connected · Supervision unavailable** means the recovered runtime is
+connected and Yokai could not verify the record needed to replace its
+supervisor.
 
 Choose **File > Shut down runtime** to stop the runtime. Yokai checks the
 connection and can refresh an expired session on the same runtime. Use

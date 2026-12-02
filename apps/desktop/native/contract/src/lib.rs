@@ -12,6 +12,7 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
+    SupervisionUnavailable,
     RuntimeStopped,
     Blocked,
 }
