@@ -569,9 +569,9 @@ impl Worker {
         self.publish(ticket,|s|s.view=candidate)
     }
 
-    fn take_cancel(&self, closing: bool) -> Result<bool, Failure> {
+    fn take_cancel(&self, terminal: Option<RunStatus>) -> Result<bool, Failure> {
         let mut state = self.shared.0.lock().map_err(|_| Failure::transport())?;
-        Ok(state.take_cancel(closing))
+        Ok(state.take_cancel(terminal))
     }
 
     fn send_cancel(&mut self, run: i64, ticket: &mut Ticket) -> Result<(u64, Request), Failure> {
@@ -619,7 +619,7 @@ impl Worker {
         let mut terminal = None;
         loop {
             if Instant::now() >= end { return Err(IoError::Deadline.into()); }
-            if self.take_cancel(terminal.is_some())? {
+            if self.take_cancel(terminal)? {
                 let run = accepted.ok_or_else(Failure::transport)?;
                 cancel = Some(self.send_cancel(run, ticket)?);
             }
@@ -628,9 +628,7 @@ impl Worker {
             {
                 if cancel_outcome.is_some_and(|outcome| outcome != state) { return Err(Failure::transport()); }
                 self.reconcile(ticket)?;
-                return self.publish(ticket, |s| {
-                    s.view.cancel_already_completed = cancel_outcome == Some(RunStatus::Completed);
-                });
+                return self.publish(ticket, |s| s.finish_cancel(cancel_outcome == Some(RunStatus::Completed)));
             }
             if !self.reply_available()? {
                 thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));

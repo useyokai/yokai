@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use yokai_desktop_contract::*;
+#[cfg(any(windows, test))]
+use yokai_ipc::RunStatus;
 use crate::{commands::Action, intent::{id, Intent, Phase, Record}};
 
 pub const VIEW_MAX: usize = 64 * 1024;
@@ -66,6 +68,7 @@ enum CancelSlot {
     Closed,
     Ready,
     Requested,
+    Completed { submit: String, clicked: bool },
 }
 
 impl BridgeState {
@@ -129,11 +132,14 @@ impl BridgeState {
             check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
             connect: runtime_idle && !self.connected,
             submit: runtime_idle && self.connected && self.view.pending.is_none() && self.view.failure.is_none() && self.view.conversation.as_ref().is_none_or(|c| c.at_history_end),
-            cancel: self.cancel == CancelSlot::Ready && self.busy && self.native_ready && self.connected
-                && !self.closing && !self.fatal && !self.quit_pending,
+            cancel: self.cancel == CancelSlot::Ready && self.busy && self.can_receive_cancel(),
             reconcile: runtime_idle && self.connected && self.view.conversation.is_some(),
             save_draft: runtime_idle,
         }
+    }
+
+    fn can_receive_cancel(&self) -> bool {
+        self.native_ready && self.connected && !self.closing && !self.fatal && !self.quit_pending
     }
 
     #[cfg(any(windows, test))]
@@ -142,6 +148,15 @@ impl BridgeState {
     }
 
     pub(crate) fn request_cancel(&mut self, submit: &str) -> Result<(), String> {
+        if self.can_receive_cancel()
+            && let CancelSlot::Completed { submit: completed, clicked } = &mut self.cancel
+            && completed.as_str() == submit
+        {
+            *clicked = true;
+            // If replay is still publishing this completion, show the notice after it resolves the intent.
+            self.view.cancel_already_completed |= self.view.pending.is_none();
+            return Ok(());
+        }
         if !self.availability().cancel || self.view.pending.as_ref().is_none_or(|p| p.submit_command_id != submit) {
             return Err("Cancel is no longer available for this turn.".into());
         }
@@ -150,10 +165,27 @@ impl BridgeState {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn take_cancel(&mut self, closing: bool) -> bool {
-        let requested = self.cancel == CancelSlot::Requested;
-        if requested || closing { self.cancel = CancelSlot::Closed; }
-        requested
+    pub(crate) fn take_cancel(&mut self, terminal: Option<RunStatus>) -> bool {
+        if self.cancel == CancelSlot::Requested {
+            self.cancel = CancelSlot::Closed;
+            return true;
+        }
+        if terminal.is_some() && !matches!(self.cancel, CancelSlot::Completed { .. }) {
+            self.cancel = match (terminal, self.view.pending.as_ref()) {
+                (Some(RunStatus::Completed), Some(pending)) => CancelSlot::Completed {
+                    submit: pending.submit_command_id.clone(),
+                    clicked: false,
+                },
+                _ => CancelSlot::Closed,
+            };
+        }
+        false
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn finish_cancel(&mut self, already_completed: bool) {
+        self.view.cancel_already_completed = self.view.pending.is_none()
+            && (already_completed || matches!(self.cancel, CancelSlot::Completed { clicked: true, .. }));
     }
 
     pub fn snapshot(&self) -> Result<ViewSnapshot, String> {
@@ -184,7 +216,10 @@ impl BridgeState {
         }
         self.reconnecting = matches!(action, Action::Connect | Action::TrayRefresh);
         match action {
-            Action::Submit(_) => self.view.cancel_already_completed = false,
+            Action::Submit(_) => {
+                self.cancel = CancelSlot::Closed;
+                self.view.cancel_already_completed = false;
+            }
             Action::Connect => self.view.connection = ConnectionState::Connecting,
             Action::TrayRefresh => {
                 self.tray_refresh_pending = false;
@@ -230,7 +265,9 @@ impl BridgeState {
             return;
         }
         self.busy = false;
-        self.cancel = CancelSlot::Closed;
+        if !matches!(self.cancel, CancelSlot::Completed { .. }) {
+            self.cancel = CancelSlot::Closed;
+        }
         if std::mem::take(&mut self.reconnecting) && std::mem::take(&mut self.quit_pending) {
             if self.request_quit().is_err() {
                 self.fail(FailureKind::ShutdownUnconfirmed, WriteCertainty::Unknown, false);
@@ -401,8 +438,20 @@ mod tray_refresh_tests {
 
     #[test]
     fn cancel_admission_is_bound_to_one_accepted_submit() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(state.request_cancel("another submit").is_err());
+        assert!(state.request_cancel(&submit).is_ok());
+        assert!(state.matches(ticket));
+        assert!(state.request_cancel(&submit).is_err());
+        assert!(state.take_cancel(Some(RunStatus::Completed)));
+        assert!(!state.take_cancel(None));
+        assert!(!state.snapshot().unwrap().availability.cancel);
+    }
+
+    fn accepted_cancel_target() -> (BridgeState, Ticket, String) {
         let mut state = connected();
         let ticket = state.reserve(Action::Submit("prompt".into())).unwrap();
+        state.queued.take();
         let mut record = Record::empty(yokai_types::InstanceId::from_bytes([1; 16]).to_string());
         record.begin("prompt".into()).unwrap();
         let intent = record.intent.as_mut().unwrap();
@@ -410,13 +459,55 @@ mod tray_refresh_tests {
         intent.accepted_run = Some(2);
         state.view.pending = Some(pending(&record.instance, intent));
         state.arm_cancel();
+        (state, ticket, intent.submit_command.clone())
+    }
+
+    #[test]
+    fn late_cancel_during_replay_accepts_only_the_completed_submit() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
         assert!(state.request_cancel("another submit").is_err());
-        assert!(state.request_cancel(&intent.submit_command).is_ok());
+        assert!(state.request_cancel(&submit).is_ok());
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
         assert!(state.matches(ticket));
-        assert!(state.request_cancel(&intent.submit_command).is_err());
-        assert!(state.take_cancel(true));
-        assert!(!state.take_cancel(false));
-        assert!(!state.snapshot().unwrap().availability.cancel);
+        assert!(!state.take_cancel(None));
+        state.view.pending = None;
+        state.finish_cancel(false);
+        assert!(state.snapshot().unwrap().cancel_already_completed);
+    }
+
+    #[test]
+    fn late_cancel_after_replay_returns_the_completed_view() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
+        state.view.pending = None;
+        state.finish_cancel(false);
+        state.complete_action(ticket);
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
+        assert!(state.request_cancel(&submit).is_ok());
+        let view = state.snapshot().unwrap();
+        assert!(view.cancel_already_completed);
+        assert!(!view.availability.cancel);
+        assert!(state.request_cancel("another submit").is_err());
+        state.reserve(Action::Submit("next prompt".into())).unwrap();
+        assert!(state.request_cancel(&submit).is_err());
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
+    }
+
+    #[test]
+    fn late_cancel_does_not_hide_definite_or_transport_failure() {
+        let (mut state, _, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Failed)));
+        assert!(state.request_cancel(&submit).is_err());
+
+        let (mut state, _, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
+        assert!(state.request_cancel(&submit).is_ok());
+        state.fail(FailureKind::Transport, WriteCertainty::Unknown, false);
+        assert!(state.request_cancel(&submit).is_err());
+        let view = state.snapshot().unwrap();
+        assert!(view.failure.is_some());
+        assert!(!view.cancel_already_completed);
     }
 
     #[test]

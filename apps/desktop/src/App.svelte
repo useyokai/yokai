@@ -121,7 +121,9 @@ async function act(action: Action) {
   actionBusy = true;
   feedback = '';
   const text = draft;
-  const activeSubmit = snapshot?.pending?.submit_command_id;
+  const cancelSubmit = snapshot?.availability.cancel
+    ? snapshot.pending?.submit_command_id
+    : undefined;
   const version = editVersion;
   try {
     await poll;
@@ -157,9 +159,8 @@ async function act(action: Action) {
         next = await desktop.reconcile();
         break;
       case 'cancel':
-        if (!allowed?.cancel || !activeSubmit || !visibleSnapshot || document.hidden)
-          return;
-        next = await desktop.cancel(activeSubmit);
+        if (!cancelSubmit || !visibleSnapshot || document.hidden) return;
+        next = await desktop.cancel(cancelSubmit);
         break;
       case 'saveDraft':
         if (
