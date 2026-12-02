@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use yokai_store::{self as store, Certainty, Instance, StoreHandle, StoreOptions, WriteReason};
-use yokai_types::{AssistantResponse, CommandId, CompleteFakeRun, ConversationDecision as Decision,
+use yokai_types::{AssistantResponse, CancelRun, CommandId, CompleteFakeRun, ConversationDecision as Decision,
     ConversationEventKind, ConversationId, CreateConversation, FakeOutcome, MessageId, ReplayCursor,
     RunState, RunTicket, SubmitMessage};
 
@@ -344,12 +344,57 @@ fn replay_pages() {
     instance.close().unwrap();
 }
 
+fn cancellation_order() {
+    let instance = fixture("cancel", 64);
+    let handle = instance.store();
+    let conversation = id(6);
+    create(&handle, conversation, "create");
+    for complete_first in [false, true] {
+        let suffix = u8::from(complete_first);
+        let permit = worker(&handle, request(conversation, 10 + suffix, &format!("submit-{suffix}"), "hello"));
+        let ticket = permit.ticket();
+        let run_id = ticket.run_id;
+        let cancel = CancelRun { command_id: command(&format!("cancel-{suffix}")), conversation_id: conversation, run_id, epoch: ticket.epoch };
+        let write_cancel = |value| handle.cancel_run(value, deadline()).unwrap().wait(deadline()).unwrap();
+        assert_eq!(write_cancel(CancelRun { epoch: ticket.epoch + 1, ..cancel.clone() }), Decision::StaleRun);
+        assert_eq!(write_cancel(CancelRun { conversation_id: id(7), ..cancel.clone() }), Decision::NotFound);
+        let finish = || permit.submit(completion(ticket, 20 + suffix, "answer").outcome, deadline()).unwrap().wait(deadline()).unwrap();
+        let result = if complete_first {
+            assert_eq!(finish(), Decision::Completed { run_id });
+            Decision::AlreadyCompleted { run_id }
+        } else {
+            assert_eq!(write_cancel(cancel.clone()), Decision::Cancelled { run_id });
+            assert_eq!(finish(), Decision::Cancelled { run_id });
+            Decision::Cancelled { run_id }
+        };
+        assert_eq!(write_cancel(cancel.clone()), result);
+        assert_eq!(write_cancel(CancelRun { epoch: ticket.epoch + 1, ..cancel }), Decision::Conflict);
+    }
+    let events = handle.replay_events(conversation, ReplayCursor::start(instance.id(), conversation), 20, deadline())
+        .unwrap().wait(deadline()).unwrap().events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[2].kind, ConversationEventKind::Cancelled);
+    assert!(matches!(&events[4].kind, ConversationEventKind::Completed(reply) if reply.text == "answer"));
+
+    let ticket = accepted(submit(&handle, request(conversation, 42, "submit-uncertain", "retained")));
+    let cancel = CancelRun { command_id: command("cancel-uncertain"), conversation_id: conversation, run_id: ticket.run_id, epoch: ticket.epoch };
+    let fault = store::test_api::WriteFault::Commit { code: rusqlite::ffi::SQLITE_IOERR, actually_commit: true };
+    let result = store::test_api::cancel_run_fault(&instance, cancel.clone(), deadline(), fault).unwrap().wait(deadline());
+    assert_eq!(result.unwrap_err().certainty, Certainty::OutcomeUnknown);
+    let root = instance.root().to_owned();
+    instance.close().unwrap();
+    let reopened = store::open_instance(&root).unwrap();
+    let handle = reopened.store();
+    assert_eq!(handle.cancel_run(cancel, deadline()).unwrap().wait(deadline()).unwrap(), Decision::Cancelled { run_id: ticket.run_id });
+    reopened.close().unwrap();
+}
+
 fn main() -> ExitCode {
     let protection = yokai_testsupport::make_non_dumpable();
     println!("{}", protection.line());
     if !protection.permits_checks() { return ExitCode::FAILURE; }
     let mut failed = false;
-    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages)] {
+    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages), ("G2-CANCEL", cancellation_order)] {
         if std::panic::catch_unwind(check).is_err() {
             println!("CHECK {id} FAIL");
             failed = true;

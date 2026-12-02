@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use yokai_types::{AssistantResponse, FakeFailure, MAX_CHUNK_BYTES, MAX_RESPONSE_BYTES, MessageId, SubmitMessage};
 
-use crate::{Chunk, ConversationModel, ModelOutcome, conversation::send_progress};
+use crate::{Cancellation, Chunk, ConversationModel, ModelOutcome, conversation::send_progress};
 
 // A single JSON event can escape every response byte and include metadata.
 const MAX_EVENT_BYTES: u64 = (6 * MAX_RESPONSE_BYTES + 16 * 1024) as u64;
@@ -40,6 +40,7 @@ impl OllamaModel {
         assistant_id: MessageId,
         progress: &SyncSender<Chunk>,
         deadline: Instant,
+        cancellation: &Cancellation,
     ) -> Result<AssistantResponse, FakeFailure> {
         let body = serde_json::to_vec(&serde_json::json!({
             "model": self.model,
@@ -57,6 +58,9 @@ impl OllamaModel {
             .timeout_global(Some(timeout))
             .build()
             .into();
+        if !cancellation.register(&agent) {
+            return Err(FakeFailure::Adapter);
+        }
         let response = agent.post(format!("http://{}/api/chat", self.endpoint))
             .header("content-type", "application/json")
             .header("accept", "application/x-ndjson")
@@ -71,7 +75,7 @@ impl OllamaModel {
         if !media_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/x-ndjson")) {
             return Err(FakeFailure::InvalidResponse);
         }
-        read_chat(BufReader::new(response.into_body().into_reader()), assistant_id, progress, deadline)
+        read_chat_controlled(BufReader::new(response.into_body().into_reader()), assistant_id, progress, deadline, cancellation)
     }
 }
 
@@ -83,8 +87,15 @@ impl ConversationModel for OllamaModel {
         progress: &SyncSender<Chunk>,
         deadline: Instant,
     ) -> Option<ModelOutcome> {
-        let result = self.chat(request.text(), assistant_id, progress, deadline);
-        if Instant::now() >= deadline {
+        self.run_cancellable(request, assistant_id, progress, deadline, &Cancellation::default())
+    }
+
+    fn run_cancellable(
+        &self, request: &SubmitMessage, assistant_id: MessageId, progress: &SyncSender<Chunk>,
+        deadline: Instant, cancellation: &Cancellation,
+    ) -> Option<ModelOutcome> {
+        let result = self.chat(request.text(), assistant_id, progress, deadline, cancellation);
+        if cancellation.is_cancelled() || Instant::now() >= deadline {
             return None;
         }
         Some(match result {
@@ -107,18 +118,29 @@ struct ChatMessage {
     content: String,
 }
 
+#[cfg(test)]
 fn read_chat(
     reader: impl BufRead,
     assistant_id: MessageId,
     progress: &SyncSender<Chunk>,
     deadline: Instant,
 ) -> Result<AssistantResponse, FakeFailure> {
+    read_chat_controlled(reader, assistant_id, progress, deadline, &Cancellation::default())
+}
+
+fn read_chat_controlled(
+    reader: impl BufRead,
+    assistant_id: MessageId,
+    progress: &SyncSender<Chunk>,
+    deadline: Instant,
+    cancellation: &Cancellation,
+) -> Result<AssistantResponse, FakeFailure> {
     let mut stream = reader.take(MAX_STREAM_BYTES);
     let mut line = Vec::new();
     let mut reply = String::new();
     let mut index = 0;
     loop {
-        if Instant::now() >= deadline {
+        if cancellation.is_cancelled() || Instant::now() >= deadline {
             return Err(FakeFailure::Adapter);
         }
         line.clear();

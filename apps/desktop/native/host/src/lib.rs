@@ -29,7 +29,7 @@ pub fn run() -> Result<i32, String> {
         return Err("WebView2 environment overrides refused.".into());
     }
     let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![commands::view_snapshot, commands::connect, commands::submit, commands::reconcile, commands::save_draft, commands::create_instance, commands::check_setup])
+        .invoke_handler(tauri::generate_handler![commands::view_snapshot, commands::connect, commands::submit, commands::cancel, commands::reconcile, commands::save_draft, commands::create_instance, commands::check_setup])
         .menu(|app| {
             let close = MenuItem::with_id(app, "close-window", "Close", true, Some("Ctrl+W"))?;
             let shutdown = MenuItem::with_id(app, "shutdown-runtime", "Shut down runtime", true, None::<&str>)?;

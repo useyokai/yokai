@@ -26,6 +26,7 @@ pub enum IntentPhase {
     AcceptanceUnknown,
     Accepted,
     CompletionUnknown,
+    CancellationUnconfirmed,
     DefinitelyRejected,
     Held,
 }
@@ -69,6 +70,7 @@ pub struct Availability {
     pub check_setup: bool,
     pub connect: bool,
     pub submit: bool,
+    pub cancel: bool,
     pub reconcile: bool,
     pub save_draft: bool,
 }
@@ -93,7 +95,7 @@ pub struct PendingIntent {
 pub struct CommittedTurn {
     pub message_id: String,
     pub prompt: String,
-    pub reply: String,
+    pub reply: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ pub struct ViewSnapshot {
     pub draft: String,
     pub conversation: Option<ConversationView>,
     pub pending: Option<PendingIntent>,
+    pub cancel_already_completed: bool,
     pub failure: Option<ViewFailure>,
 }
 

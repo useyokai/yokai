@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use yokai_types::{AssistantResponse, CommandId, ConversationId, FakeFailure, MAX_RESPONSE_BYTES, MessageId, SubmitMessage};
 
 use super::{MAX_EVENT_BYTES, OllamaModel, read_chat};
-use crate::{Chunk, ConversationModel, ModelOutcome};
+use crate::{Cancellation, Chunk, ConversationModel, ModelOutcome};
 
 const WAIT: Duration = Duration::from_secs(5);
 const PART: &str = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}\n";
@@ -107,6 +107,30 @@ fn incomplete_and_failed_streams_never_return_a_reply() {
         assert_eq!(result, Some(ModelOutcome::Failed(expected)));
         assert_eq!(receiver.try_recv().unwrap().text, "Hello ");
     }
+}
+
+#[test]
+fn cancellation_interrupts_a_stalled_body() {
+    let (address, server) = serve(|mut stream| {
+        read_request(&mut stream);
+        write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n{:x}\r\n{PART}\r\n", PART.len()).unwrap();
+        let received = stream.read(&mut [0; 1]);
+        assert!(matches!(received, Ok(0)) || received.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset));
+    });
+    let model = OllamaModel::new(address, "local-test").unwrap();
+    let (progress, chunks) = mpsc::sync_channel(1);
+    let (terminal, result) = mpsc::sync_channel(1);
+    let cancel = std::sync::Arc::new(Cancellation::default());
+    let worker_cancel = cancel.clone();
+    let worker = thread::spawn(move || {
+        terminal.send(model.run_cancellable(&request(), MessageId::from_bytes([3; 16]), &progress,
+            Instant::now() + WAIT, &worker_cancel)).unwrap();
+    });
+    assert_eq!(chunks.recv_timeout(WAIT).unwrap().text, "Hello ");
+    cancel.cancel();
+    assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+    worker.join().unwrap();
+    server.join().unwrap();
 }
 
 #[test]

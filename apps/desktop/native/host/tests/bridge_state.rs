@@ -153,7 +153,7 @@ fn combined_view_is_validated_before_retiring_original_intent() {
     let mut record=Record::empty(InstanceId::from_bytes([0x11; 16]).to_string()); record.begin("original".into()).unwrap();
     let original=record.bytes().unwrap();
     let mut next=record.clone(); next.intent=None; next.draft="d".repeat(16384);
-    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:"r".repeat(48000)}],history_cursor:Some("3".into()),at_history_end:true};
+    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:Some("r".repeat(48000))}],history_cursor:Some("3".into()),at_history_end:true};
     assert!(yokai_ipc::encode(&history,VIEW_MAX).is_ok());
     assert!(reconciled(&BridgeState::new(true,String::new(),None).view,&next,history).is_err());
     assert_eq!(record.bytes().unwrap(),original);

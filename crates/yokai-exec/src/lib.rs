@@ -3,6 +3,9 @@
 //! This crate must not depend on a specific engine; execution records stay owned by
 //! `yokai-store`.
 #![forbid(unsafe_code)]
+
+mod cancellation;
+pub use cancellation::Cancellation;
 mod conversation;
 mod fake;
 pub use conversation::{

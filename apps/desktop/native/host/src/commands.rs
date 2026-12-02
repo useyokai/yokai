@@ -2,11 +2,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use yokai_desktop_contract::{SaveDraftRequest, SubmitRequest, MAX_TEXT_BYTES};
 
-pub const COMMANDS: &[&str] = &["view_snapshot", "connect", "submit", "reconcile", "save_draft", "create_instance", "check_setup"];
+pub const COMMANDS: &[&str] = &["view_snapshot", "connect", "submit", "cancel", "reconcile", "save_draft", "create_instance", "check_setup"];
 pub const DOCUMENT: &str = "https://tauri.localhost/";
 
 #[derive(Clone, Debug)]
-pub enum Action { Snapshot, Connect, TrayRefresh, Submit(String), Reconcile, SaveDraft(String), CreateInstance, CheckSetup, Shutdown }
+pub enum Action { Snapshot, Connect, TrayRefresh, Submit(String), Cancel(String), Reconcile, SaveDraft(String), CreateInstance, CheckSetup, Shutdown }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +35,12 @@ pub fn parse(command: &str, body: &Value) -> Result<Action, String> {
                 "check_setup" => Action::CheckSetup,
                 _ => Action::Reconcile,
             })
+        }
+        "cancel" => {
+            let submit = object.get("submit").and_then(Value::as_str).ok_or("Expected the active Submit identity.")?;
+            if object.len() != 1 || submit.len() != 36 { return Err("Invalid Cancel envelope.".into()); }
+            crate::intent::id(submit)?;
+            Ok(Action::Cancel(submit.into()))
         }
         "submit" | "save_draft" => {
             let inner = object.get("request").and_then(Value::as_object).ok_or("Missing typed request.")?;
@@ -74,6 +80,9 @@ pub async fn connect(request: tauri::ipc::Request<'_>, window: tauri::WebviewWin
 #[cfg(windows)]
 #[tauri::command]
 pub async fn submit(request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow, bridge: tauri::State<'_, crate::connection::Bridge>) -> Result<yokai_desktop_contract::ViewSnapshot, String> { invoke("submit", request, window, bridge).await }
+#[cfg(windows)]
+#[tauri::command]
+pub async fn cancel(request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow, bridge: tauri::State<'_, crate::connection::Bridge>) -> Result<yokai_desktop_contract::ViewSnapshot, String> { invoke("cancel", request, window, bridge).await }
 #[cfg(windows)]
 #[tauri::command]
 pub async fn reconcile(request: tauri::ipc::Request<'_>, window: tauri::WebviewWindow, bridge: tauri::State<'_, crate::connection::Bridge>) -> Result<yokai_desktop_contract::ViewSnapshot, String> { invoke("reconcile", request, window, bridge).await }

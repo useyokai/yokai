@@ -11,6 +11,7 @@ use yokai_types::{
 };
 
 use crate::fake::FakeModel;
+use crate::Cancellation;
 
 pub use yokai_types::FakeOutcome as ModelOutcome;
 
@@ -54,6 +55,16 @@ pub trait ConversationModel: Send + Sync {
         progress: &mpsc::SyncSender<Chunk>,
         deadline: Instant,
     ) -> Option<ModelOutcome>;
+
+    fn run_cancellable(
+        &self, request: &SubmitMessage, assistant_id: MessageId, progress: &mpsc::SyncSender<Chunk>,
+        deadline: Instant, cancellation: &Cancellation,
+    ) -> Option<ModelOutcome> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        self.run(request, assistant_id, progress, deadline)
+    }
 }
 
 pub struct ConversationRuntime {
@@ -66,15 +77,23 @@ pub struct ConversationRuntime {
 struct Dispatch {
     closing: bool,
     panicked: bool,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<ModelWorker>,
+}
+
+struct ModelWorker {
+    handle: JoinHandle<()>,
+    #[cfg(windows)]
+    ticket: RunTicket,
+    #[cfg(windows)]
+    cancellation: Arc<Cancellation>,
 }
 
 impl Dispatch {
     fn reap(&mut self) {
         let mut index = 0;
         while index < self.workers.len() {
-            if self.workers[index].is_finished() {
-                self.panicked |= self.workers.swap_remove(index).join().is_err();
+            if self.workers[index].handle.is_finished() {
+                self.panicked |= self.workers.swap_remove(index).handle.join().is_err();
             } else {
                 index += 1;
             }
@@ -271,6 +290,24 @@ impl ConversationClient {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cancel_run(&self, request: yokai_types::CancelRun, deadline: Instant) -> Result<Decision, ClientError> {
+        if self.dispatch().closing {
+            return Err(ClientError::Closing);
+        }
+        let (run, epoch) = (request.run_id, request.epoch);
+        let decision = self.store.cancel_run(request, deadline)?.wait(deadline)?;
+        if decision == (Decision::Cancelled { run_id: run }) {
+            let cancellation = self.dispatch().workers.iter()
+                .find(|worker| worker.ticket.run_id == run && worker.ticket.epoch == epoch)
+                .map(|worker| Arc::clone(&worker.cancellation));
+            if let Some(cancellation) = cancellation {
+                cancellation.cancel();
+            }
+        }
+        Ok(decision)
+    }
+
     fn start(&self, completion_permit: WorkerCompletion, request: SubmitMessage, assistant_id: MessageId, deadline: Instant) -> Submission {
         let ticket = completion_permit.ticket();
         let mut gate = loop {
@@ -294,10 +331,17 @@ impl ConversationClient {
         let (chunks, progress) = mpsc::sync_channel(PROGRESS_CAPACITY);
         let (terminal, completion) = mpsc::sync_channel(1);
         let model = Arc::clone(&self.model);
+        let cancellation = Arc::new(Cancellation::default());
+        let control = Arc::clone(&cancellation);
         let worker = thread::Builder::new().name(format!("yokai-model-{}", ticket.run_id)).spawn(move || {
-            let outcome = model.run(&request, assistant_id, &chunks, deadline);
+            let outcome = model.run_cancellable(&request, assistant_id, &chunks, deadline, &control);
             drop(chunks);
-            let Some(outcome) = outcome else { return; };
+            let Some(outcome) = outcome else {
+                if control.is_cancelled() {
+                    let _ = terminal.send(Ok(Decision::Cancelled { run_id: ticket.run_id }));
+                }
+                return;
+            };
             let result = completion_permit.submit(outcome, deadline).and_then(|pending| pending.wait(deadline));
             #[cfg(all(windows, feature = "test-api"))]
             if result.is_ok() { crate::local_runtime::test_api::event("writer-confirmed"); }
@@ -305,7 +349,13 @@ impl ConversationClient {
         });
         match worker {
             Ok(worker) => {
-                gate.workers.push(worker);
+                gate.workers.push(ModelWorker {
+                    handle: worker,
+                    #[cfg(windows)]
+                    ticket,
+                    #[cfg(windows)]
+                    cancellation,
+                });
                 Submission::Streaming { ticket, stream: Stream { progress, completion: PendingCompletion(completion) } }
             }
             Err(_) => Submission::AcceptedWithoutDispatch { ticket, reason: DispatchStop::WorkerUnavailable },

@@ -27,19 +27,24 @@ const pending = $derived(snapshot?.pending);
       >
     {/if}
     {#each conversation?.committed ?? [] as turn (turn.message_id)}
-      <div class="turn" role="group" aria-label="Committed exchange">
+      <div class="turn" role="group" aria-label={turn.reply === null ? 'Cancelled exchange' : 'Committed exchange'}>
         <Message align="end" speaker="You">
           <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
           {#snippet footer()}
             <CopyMessage text={turn.prompt} />
           {/snippet}
         </Message>
-        <Message speaker="Yokai" {avatar}>
-          <p class="message-text reply-text">{turn.reply}</p>
-          {#snippet footer()}
-            <CopyMessage text={turn.reply} />
-          {/snippet}
-        </Message>
+        {#if turn.reply !== null}
+          {@const reply = turn.reply}
+          <Message speaker="Yokai" {avatar}>
+            <p class="message-text reply-text">{reply}</p>
+            {#snippet footer()}
+              <CopyMessage text={reply} />
+            {/snippet}
+          </Message>
+        {:else}
+          <p class="pending-phase">Cancelled</p>
+        {/if}
       </div>
     {/each}
     {#if pending}
