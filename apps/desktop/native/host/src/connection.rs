@@ -352,6 +352,7 @@ impl Worker {
         if self.remote.is_some() {
             match self.exchange(Request::Status) {
                 Ok(Reply::Status { lifecycle, store }) if lifecycle == "running" && store == "running" => {
+                    self.watch_runtime(&endpoint)?;
                     return self.publish(ticket, |state| {
                         state.connected = true;
                         state.view.connection = ConnectionState::Connected;
@@ -406,6 +407,10 @@ impl Worker {
             .zip(self.runtime.as_ref()).zip(self.remote.as_ref())
             && supervisor.enabled(input).map_err(|_| Failure::persistence())?
         {
+            supervisor.start_if_needed(input, endpoint).map_err(|error| {
+                eprintln!("Cannot bootstrap the independent supervisor: {error}");
+                Failure::persistence()
+            })?;
             supervisor.watch(remote.watch_process().map_err(|_| Failure::transport())?, endpoint.clone());
         }
         Ok(())

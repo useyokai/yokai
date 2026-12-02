@@ -40,7 +40,7 @@ pub(crate) mod windows {
         io,
         os::windows::process::CommandExt,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -73,6 +73,31 @@ pub(crate) mod windows {
         supervisor.run_owned(&input, initial)
     }
 
+    fn owner_busy(error: &io::Error) -> bool {
+        use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        error.kind() == io::ErrorKind::WouldBlock
+            || error.raw_os_error().is_some_and(|code| {
+                code == ERROR_SHARING_VIOLATION.0 as i32 || code == ERROR_LOCK_VIOLATION.0 as i32
+            })
+    }
+
+    #[cfg(test)]
+    mod lease_tests {
+        use super::owner_busy;
+        use std::io;
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+
+        #[test]
+        fn only_lock_contention_counts_as_an_existing_owner() {
+            for error in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+                assert!(owner_busy(&io::Error::from_raw_os_error(error.0 as i32)));
+            }
+            assert!(owner_busy(&io::Error::from(io::ErrorKind::WouldBlock)));
+            assert!(!owner_busy(&io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32)));
+            assert!(!owner_busy(&io::Error::from(io::ErrorKind::NotFound)));
+        }
+    }
+
     fn retain_uncertain(reason: &str) -> ! {
         eprintln!("STOP | {reason} Preserve the supervisor and its resources.");
         loop { thread::park(); }
@@ -90,6 +115,7 @@ pub(crate) mod windows {
         budget: RestartBudget,
         watched: Option<(Peer, Endpoint)>,
         pending: Option<Endpoint>,
+        launched: Option<Child>,
     }
 
     impl Supervisor {
@@ -99,6 +125,7 @@ pub(crate) mod windows {
                 budget: RestartBudget::default(),
                 watched: None,
                 pending: None,
+                launched: None,
             }
         }
 
@@ -186,10 +213,51 @@ pub(crate) mod windows {
             read_control(&path)
         }
 
+        pub(crate) fn start_if_needed(&mut self, input: &RuntimeInput, endpoint: &Endpoint) -> Result<()> {
+            if !self.enabled(input)? || endpoint.epoch.runtime_epoch != 1 {
+                return Ok(());
+            }
+            if let Some(child) = &mut self.launched
+                && child.try_wait()?.is_none()
+            {
+                return Ok(());
+            }
+
+            // Only a desktop with authenticated Running reaches this path. The
+            // claim still verifies the process and saved launch independently.
+            {
+                let _dispatch = self.dispatch_lock()?;
+                if !self.enabled(input)? {
+                    return Ok(());
+                }
+                if self.independent()? {
+                    match InstanceLock::open_and_lock(&self.owner_path()) {
+                        Ok(vacant) => drop(vacant),
+                        Err(error) if owner_busy(&error) => return Ok(()),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                first_run::verify_initial_runtime(&self.attempt, input, endpoint)?;
+            }
+            // The child acquires the dispatch guard itself before claiming the
+            // lease. Never hold the guard across this launch.
+            let id = yokai_ipc::nonce()?;
+            let child = Command::new(std::env::current_exe()?)
+                .arg("--supervise")
+                .current_dir(&self.attempt)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .stdin(Stdio::null())
+                .stdout(first_run::create_file(&self.attempt.join(format!("supervisor-{id}.stdout.log")))?)
+                .stderr(first_run::create_file(&self.attempt.join(format!("supervisor-{id}.stderr.log")))?)
+                .spawn()?;
+            self.launched = Some(child);
+            Ok(())
+        }
+
         fn claim_independent(&mut self, input: &RuntimeInput) -> Result<(InstanceLock, Endpoint)> {
             let _dispatch = self.dispatch_lock()?;
-            if !self.enabled(input)? || self.independent()? {
-                return Err("Independent supervision requires a fresh managed Instance and an unused claim.".into());
+            if !self.enabled(input)? {
+                return Err("Independent supervision requires a running managed Instance.".into());
             }
             let endpoint = self.endpoint(input)?;
             first_run::verify_initial_runtime(&self.attempt, input, &endpoint)?;
@@ -202,13 +270,20 @@ pub(crate) mod windows {
             let pin = ImagePin::open(&input.enrollment.peer_image, &input.enrollment.peer_sha256)?;
             let identity = ProcessIdentity { pid: endpoint.pid, creation_time: endpoint.creation_time };
             let peer = Peer::watch_verified(identity, &pin)?;
-            let owner = InstanceLock::create_and_lock(&self.owner_path())?;
+            let owner = if self.independent()? {
+                InstanceLock::open_and_lock(&self.owner_path())?
+            } else {
+                InstanceLock::create_and_lock(&self.owner_path())?
+            };
             self.watch(peer, endpoint.clone());
             Ok((owner, endpoint))
         }
 
         fn run_owned(&mut self, input: &RuntimeInput, initial: Endpoint) -> Result<()> {
-            println!("SUPERVISOR Watching {} {} {}", initial.epoch.runtime_epoch, initial.pid, initial.creation_time);
+            println!(
+                "SUPERVISOR Watching {} {} {} {}",
+                initial.epoch.runtime_epoch, initial.pid, initial.creation_time, std::process::id(),
+            );
             while self.enabled(input)? {
                 let now = Instant::now();
                 if self.observe_exit(now)? && self.budget.attempts != 0 {
