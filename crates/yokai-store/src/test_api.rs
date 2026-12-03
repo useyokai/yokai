@@ -79,6 +79,9 @@ pub fn submit_message_fault(instance: &Instance, request: yokai_types::SubmitMes
 pub fn complete_fake_run_fault(instance: &Instance, request: yokai_types::CompleteFakeRun, deadline: std::time::Instant, fault: WriteFault) -> Result<crate::PendingConversation, crate::WriteFailure> {
     instance.store().conversation_fault(crate::conversation::ConversationWrite::Complete(request), deadline, fault)
 }
+pub fn cancel_run_fault(instance: &Instance, request: yokai_types::CancelRun, deadline: std::time::Instant, fault: WriteFault) -> Result<crate::PendingConversation, crate::WriteFailure> {
+    instance.store().conversation_fault(crate::conversation::ConversationWrite::Cancel(request), deadline, fault)
+}
 pub fn write_probe(instance: &Instance, deadline: std::time::Instant, probe: WriteProbe) -> Result<crate::PendingWrite, crate::WriteFailure> {
     instance.store().write_probe(deadline, probe)
 }

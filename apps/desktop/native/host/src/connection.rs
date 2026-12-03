@@ -71,7 +71,9 @@ impl Bridge {
 
     pub fn admit(&self, action: Action) -> Result<ViewSnapshot, String> {
         let mut state = self.shared.0.lock().map_err(|_| "Desktop state unavailable.")?;
-        if !matches!(action, Action::Snapshot) {
+        if let Action::Cancel(ref submit) = action {
+            state.request_cancel(submit)?;
+        } else if !matches!(action, Action::Snapshot) {
             state.reserve(action)?;
             self.shared.1.notify_one();
         }
@@ -272,12 +274,22 @@ impl Worker {
         result.map_err(Into::into)
     }
     fn receive(&mut self, sequence: u64, end: Instant) -> Result<Reply, Failure> {
+        let (request, body) = self.receive_frame(end)?;
+        if request != sequence { return Err(Failure::transport()); }
+        Ok(body)
+    }
+    fn receive_frame(&mut self, end: Instant) -> Result<(u64, Reply), Failure> {
         let mut lease=self.claim_io()?;
         let result=self.remote.as_mut().ok_or_else(Failure::transport)?.receive(end);
         lease.retained=matches!(&result,Err(IoError::PendingRetained));
         let frame=result?;
-        if frame.request != sequence { return Err(Failure::transport()); }
-        Ok(frame.body)
+        Ok((frame.request, frame.body))
+    }
+    fn reply_available(&self) -> Result<bool, Failure> {
+        let mut lease = self.claim_io()?;
+        let result = self.remote.as_ref().ok_or_else(Failure::transport)?.reply_available();
+        lease.retained = matches!(&result, Err(IoError::PendingRetained));
+        result.map_err(Into::into)
     }
     fn exchange(&mut self, request: Request) -> Result<Reply, Failure> {
         let sequence = self.send(request)?;
@@ -537,7 +549,7 @@ impl Worker {
             if let Some((run,(_,text))) = replay.runs.iter().find(|(_, (m,_))| m==&i.message) {
                 if text!=&i.text || i.accepted_run.is_some_and(|r| r!=*run) { return Err(Failure::transport()); }
                 self.operation.accepted_run=Some(*run);
-                if replay.completed_runs.contains(run) {
+                if replay.completed_runs.contains(run) || replay.cancelled_runs.contains(run) {
                     self.operation.committed=true;
                     next.intent=None;
                 } else {
@@ -556,6 +568,30 @@ impl Worker {
         self.store.as_mut().unwrap().save(next).map_err(|_|Failure::persistence())?;
         self.publish(ticket,|s|s.view=candidate)
     }
+
+    fn take_cancel(&self, terminal: Option<RunStatus>) -> Result<bool, Failure> {
+        let mut state = self.shared.0.lock().map_err(|_| Failure::transport())?;
+        Ok(state.take_cancel(terminal))
+    }
+
+    fn send_cancel(&mut self, run: i64, ticket: &mut Ticket) -> Result<(u64, Request), Failure> {
+        let epoch = self.authenticated_endpoint.as_ref().ok_or_else(Failure::transport)?.epoch.runtime_epoch;
+        let store = self.store.as_mut().ok_or_else(Failure::persistence)?;
+        let mut record = store.value.clone();
+        let intent = record.intent.as_mut().ok_or_else(Failure::persistence)?;
+        if intent.accepted_run != Some(run) || !matches!(intent.phase, Phase::Accepted) || intent.cancel.is_some() {
+            return Err(Failure::persistence());
+        }
+        let command = crate::intent::nonce().map_err(|_| Failure::persistence())?;
+        intent.cancel = Some(crate::intent::CancelIntent { command: command.clone(), epoch });
+        let request = Request::Cancel { command, conversation: intent.conversation.clone(), run, epoch };
+        store.save(record).map_err(|_| Failure::persistence())?;
+        self.publish(ticket, |state| {
+            if let Some(pending) = state.view.pending.as_mut() { pending.phase = IntentPhase::CancellationUnconfirmed; }
+        })?;
+        Ok((self.send(request.clone())?, request))
+    }
+
     fn submit(&mut self, text: String, ticket: &mut Ticket) -> Result<(), Failure> {
         self.open()?;
         self.operation=OperationFacts::default();
@@ -578,19 +614,49 @@ impl Worker {
         let request=self.send(Request::Submit { command:intent.submit_command, conversation:intent.conversation, message:intent.message, text:intent.text })?;
         let end=Instant::now()+Duration::from_secs(18);
         let mut accepted=None; let mut progress_index=None;
+        let mut cancel = None;
+        let mut cancel_outcome = None;
+        let mut terminal = None;
         loop {
-            match self.receive(request,end)? {
+            if Instant::now() >= end { return Err(IoError::Deadline.into()); }
+            if self.take_cancel(terminal)? {
+                let run = accepted.ok_or_else(Failure::transport)?;
+                cancel = Some(self.send_cancel(run, ticket)?);
+            }
+            if let Some(state) = terminal
+                && (cancel.is_none() || cancel_outcome.is_some())
+            {
+                if cancel_outcome.is_some_and(|outcome| outcome != state) { return Err(Failure::transport()); }
+                self.reconcile(ticket)?;
+                return self.publish(ticket, |s| s.finish_cancel(cancel_outcome == Some(RunStatus::Completed)));
+            }
+            if !self.reply_available()? {
+                thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
+                continue;
+            }
+            let (sequence, reply) = self.receive_frame(end)?;
+            if cancel.as_ref().is_some_and(|(id, _)| *id == sequence) && cancel_outcome.is_none() {
+                cancel_outcome = Some(match reply {
+                    Reply::Decision { code, run, state: Some(RunStatus::Cancelled) } if code == "cancelled" && run == accepted => RunStatus::Cancelled,
+                    Reply::Decision { code, run, state: Some(RunStatus::Completed) } if code == "already_completed" && run == accepted => RunStatus::Completed,
+                    _ => return Err(Failure::transport()),
+                });
+                continue;
+            }
+            if sequence != request || terminal.is_some() { return Err(Failure::transport()); }
+            match reply {
                 Reply::Decision { code, run:Some(run), state:Some(RunStatus::Open) } if code=="accepted" && run>0 && accepted.is_none() => {
                     accepted=Some(run); self.phase(Phase::Accepted,Some(run),ticket)?;
+                    self.publish(ticket, BridgeState::arm_cancel)?;
                 }
                 Reply::Progress { run,index,text } if accepted==Some(run) && progress_index.is_none_or(|last| index>last) && text.len()<=1024 => {
                     progress_index=Some(index);
                     self.publish(ticket, |s| { if let Some(p)=&mut s.view.pending { p.provisional_reply=Some(text); } })?;
                 }
-                Reply::Decision { code, run:Some(run), state:Some(state) } if run>0 && matches!(code.as_str(),"completed"|"failed"|"duplicate"|"accepted_without_dispatch") => {
-                    if accepted.is_some_and(|r| r!=run) || !matches!((code.as_str(),state), ("completed",RunStatus::Completed)|("failed",RunStatus::Failed)|("duplicate",_)|("accepted_without_dispatch",RunStatus::Open)) { return Err(Failure::transport()); }
-                    self.phase(Phase::Accepted,Some(run),ticket)?;
-                    return self.reconcile(ticket);
+                Reply::Decision { code, run:Some(run), state:Some(state) } if run>0 && matches!(code.as_str(),"completed"|"cancelled"|"failed"|"duplicate"|"accepted_without_dispatch") => {
+                    if accepted.is_some_and(|r| r!=run) || !matches!((code.as_str(),state), ("completed",RunStatus::Completed)|("cancelled",RunStatus::Cancelled)|("failed",RunStatus::Failed)|("duplicate",_)|("accepted_without_dispatch",RunStatus::Open)) { return Err(Failure::transport()); }
+                    if accepted.is_none() { self.phase(Phase::Accepted,Some(run),ticket)?; }
+                    terminal = Some(state);
                 }
                 other => return self.reject(other,ticket),
             }
@@ -696,7 +762,7 @@ impl Worker {
                     result.and_then(|_| self.publish_record(&mut ticket)).and_then(|_|self.acknowledge())
                 }
                 Action::Shutdown=>self.shutdown(&mut ticket),
-                Action::Snapshot=>Err(Failure::transport()),
+                Action::Snapshot | Action::Cancel(_)=>Err(Failure::transport()),
             };
             if let Err(failure)=outcome {
                 if failure.retained {
@@ -705,7 +771,8 @@ impl Worker {
                 if let Ok(mut state)=self.shared.0.lock() {
                     if !state.closing {
                         if let Some(pending)=state.view.pending.as_mut() {
-                            if self.operation.accepted_run.is_some() && !matches!(pending.phase,IntentPhase::Held) { pending.phase=IntentPhase::Accepted; }
+                            if matches!(pending.phase, IntentPhase::CancellationUnconfirmed) { /* Preserve the saved Cancel identity. */ }
+                            else if self.operation.accepted_run.is_some() && !matches!(pending.phase,IntentPhase::Held) { pending.phase=IntentPhase::Accepted; }
                             else if !matches!(pending.phase,IntentPhase::DefinitelyRejected|IntentPhase::Accepted|IntentPhase::Held) { pending.phase=IntentPhase::AcceptanceUnknown; }
                         }
                         if setting_up {

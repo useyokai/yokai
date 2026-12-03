@@ -113,12 +113,31 @@ pub struct RunTicket {
     pub epoch: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelRun {
+    pub command_id: CommandId,
+    pub conversation_id: ConversationId,
+    pub run_id: i64,
+    pub epoch: i64,
+}
+
+impl CancelRun {
+    pub fn canonical_payload(&self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(self.conversation_id.as_bytes());
+        bytes[16..24].copy_from_slice(&self.run_id.to_be_bytes());
+        bytes[24..].copy_from_slice(&self.epoch.to_be_bytes());
+        bytes
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunState {
     Open,
     Held,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +186,8 @@ pub enum ConversationDecision {
     Duplicate { run_id: i64, state: RunState },
     Completed { run_id: i64 },
     Failed { run_id: i64, reason: FakeFailure },
+    Cancelled { run_id: i64 },
+    AlreadyCompleted { run_id: i64 },
     Conflict,
     Busy,
     NotFound,
@@ -199,6 +220,7 @@ pub enum ConversationEventKind {
     Completed(ConversationMessage),
     Failed(FakeFailure),
     Held,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

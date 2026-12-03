@@ -174,6 +174,10 @@ impl StoreHandle {
         Ok(crate::PendingFakeRun { pending, store: self.clone() })
     }
 
+    pub fn cancel_run(&self, request: yokai_types::CancelRun, deadline: Instant) -> Result<crate::PendingConversation, WriteFailure> {
+        self.submit_conversation(ConversationWrite::Cancel(request), deadline)
+    }
+
     pub fn complete_fake_run(&self, request: CompleteFakeRun, deadline: Instant) -> Result<crate::PendingConversation, WriteFailure> {
         self.submit_conversation(ConversationWrite::Complete(request), deadline)
     }

@@ -3,7 +3,7 @@ use std::time::Instant;
 use yokai_ipc::{Event, Reply, Request, RunStatus};
 use yokai_store::{Certainty, Phase, ReadError, StoreState, WriteFailure, WriteReason};
 use yokai_types::{
-    CommandId, ConversationDecision, ConversationEventKind, CreateConversation, MessageId,
+    CancelRun, CommandId, ConversationDecision, ConversationEventKind, CreateConversation, MessageId,
     ReplayCursor, RunState, SubmitMessage,
 };
 
@@ -29,6 +29,7 @@ fn status(state: RunState) -> RunStatus {
         RunState::Held => RunStatus::Held,
         RunState::Completed => RunStatus::Completed,
         RunState::Failed => RunStatus::Failed,
+        RunState::Cancelled => RunStatus::Cancelled,
     }
 }
 
@@ -43,6 +44,8 @@ pub(super) fn decision_reply(decision: ConversationDecision) -> Reply {
         Accepted(ticket) => ("accepted", Some(ticket.run_id), Some(RunStatus::Open)),
         Duplicate { run_id, state } => ("duplicate", Some(run_id), Some(status(state))),
         Completed { run_id } => ("completed", Some(run_id), Some(RunStatus::Completed)),
+        Cancelled { run_id } => ("cancelled", Some(run_id), Some(RunStatus::Cancelled)),
+        AlreadyCompleted { run_id } => ("already_completed", Some(run_id), Some(RunStatus::Completed)),
         Failed { run_id, .. } => ("failed", Some(run_id), Some(RunStatus::Failed)),
         Conflict => ("conflict", None, None),
         Busy => ("busy", None, None),
@@ -136,6 +139,14 @@ pub(super) fn dispatch(client: &ConversationClient, request: Request, deadline: 
                 Err(error) => client_error(error),
             }
         }
+        Request::Cancel { command, conversation, run, epoch } => {
+            let (Ok(command_id), Ok(conversation_id)) = (CommandId::new(&command), conversation.parse()) else {
+                return invalid();
+            };
+            if run < 1 || epoch < 1 { return invalid(); }
+            client.cancel_run(CancelRun { command_id, conversation_id, run_id: run, epoch }, deadline)
+                .map_or_else(client_error, decision_reply)
+        }
         Request::Read { conversation } => {
             let Ok(id) = conversation.parse() else { return invalid() };
             match client.read_conversation(id, deadline) {
@@ -158,6 +169,7 @@ pub(super) fn dispatch(client: &ConversationClient, request: Request, deadline: 
                             ConversationEventKind::Completed(message) => ("completed", Some(message)),
                             ConversationEventKind::Failed(_) => ("failed", None),
                             ConversationEventKind::Held => ("held", None),
+                            ConversationEventKind::Cancelled => ("cancelled", None),
                         };
                         Event {
                             sequence: event.sequence,

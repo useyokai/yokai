@@ -153,7 +153,7 @@ fn combined_view_is_validated_before_retiring_original_intent() {
     let mut record=Record::empty(InstanceId::from_bytes([0x11; 16]).to_string()); record.begin("original".into()).unwrap();
     let original=record.bytes().unwrap();
     let mut next=record.clone(); next.intent=None; next.draft="d".repeat(16384);
-    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:"r".repeat(48000)}],history_cursor:Some("3".into()),at_history_end:true};
+    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:Some("r".repeat(48000))}],history_cursor:Some("3".into()),at_history_end:true};
     assert!(yokai_ipc::encode(&history,VIEW_MAX).is_ok());
     assert!(reconciled(&BridgeState::new(true,String::new(),None).view,&next,history).is_err());
     assert_eq!(record.bytes().unwrap(),original);
@@ -261,6 +261,67 @@ fn unconfirmed_quit_keeps_the_window_open() {
     assert!(!state.begin_window_close(true));
     assert!(!state.closing);
     assert!(state.begin_window_close(false));
+}
+
+fn state_with_held_turn() -> BridgeState {
+    use yokai_desktop::{intent::{Phase, Record}, projection::pending};
+
+    let mut record = Record::empty(InstanceId::from_bytes([0x33; 16]).to_string());
+    record.begin("original prompt".into()).unwrap();
+    let intent = record.intent.as_mut().unwrap();
+    intent.phase = Phase::Held;
+    intent.accepted_run = Some(2);
+    let bytes = record.bytes().unwrap();
+    let restored = Record::decode(&bytes, &record.instance).unwrap();
+    let mut state = connected_state();
+    state.view.pending = Some(pending(&restored.instance, restored.intent.as_ref().unwrap()));
+    state
+}
+
+#[test]
+fn quit_preserves_a_held_turn_through_confirmed_shutdown() {
+    let mut state = state_with_held_turn();
+    let original = serde_json::to_value(state.snapshot().unwrap().pending).unwrap();
+
+    assert!(state.request_quit().unwrap());
+    assert!(matches!(state.queued.take(), Some(Action::Shutdown)));
+    assert!(!state.begin_window_close(true));
+
+    state.confirm_runtime_stopped();
+    state.busy = false;
+    assert!(state.begin_window_close(true));
+    let view = state.snapshot().unwrap();
+    assert_eq!(serde_json::to_value(view.pending).unwrap(), original);
+    assert!(!view.availability.submit);
+}
+
+#[test]
+fn quit_can_close_a_stopped_runtime_with_a_held_turn() {
+    let mut state = state_with_held_turn();
+    let original = serde_json::to_value(state.snapshot().unwrap().pending).unwrap();
+    state.confirm_runtime_stopped();
+
+    assert!(!state.request_quit().unwrap());
+    assert!(state.queued.is_none());
+    assert!(state.begin_window_close(true));
+    assert_eq!(serde_json::to_value(state.snapshot().unwrap().pending).unwrap(), original);
+}
+
+#[test]
+fn quit_still_refuses_active_and_uncertain_turns() {
+    use yokai_desktop_contract::IntentPhase;
+
+    for phase in [IntentPhase::SubmittingMessage, IntentPhase::Accepted, IntentPhase::AcceptanceUnknown,
+        IntentPhase::CompletionUnknown] {
+        let mut state = state_with_held_turn();
+        state.view.pending.as_mut().unwrap().phase = phase;
+        let original = serde_json::to_value(state.snapshot().unwrap().pending).unwrap();
+
+        assert!(state.request_quit().is_err());
+        assert!(state.queued.is_none());
+        assert!(!state.begin_window_close(true));
+        assert_eq!(serde_json::to_value(state.snapshot().unwrap().pending).unwrap(), original);
+    }
 }
 
 #[test]

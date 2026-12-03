@@ -14,6 +14,7 @@ export const desktop = {
   connect: () => invoke<ViewSnapshot>('connect'),
   submit: (request: SubmitRequest) =>
     invoke<ViewSnapshot>('submit', { request }),
+  cancel: (submit: string) => invoke<ViewSnapshot>('cancel', { submit }),
   reconcile: () => invoke<ViewSnapshot>('reconcile'),
   saveDraft: (request: SaveDraftRequest) =>
     invoke<ViewSnapshot>('save_draft', { request }),

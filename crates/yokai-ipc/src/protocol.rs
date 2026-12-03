@@ -101,13 +101,14 @@ pub struct Frame<T> {
     pub body: T,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     #[serde(deserialize_with = "deserialize_empty_request")]
     Status,
     Create { command: String, conversation: String },
     Submit { command: String, conversation: String, message: String, text: String },
+    Cancel { command: String, conversation: String, run: i64, epoch: i64 },
     Read { conversation: String },
     Replay { instance: String, conversation: String, after: i64, limit: usize },
     #[serde(deserialize_with = "deserialize_empty_request")]
@@ -131,6 +132,7 @@ pub enum RunStatus {
     Held,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

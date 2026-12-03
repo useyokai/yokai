@@ -1,4 +1,4 @@
-//! The Instance owner coordinates fake workers after confirmed durable admission.
+//! The Instance owner coordinates model workers after confirmed durable admission.
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
@@ -6,11 +6,66 @@ use std::time::{Duration, Instant};
 use yokai_store::{FakeAdmission, Instance, InstanceError, ReadError, StoreHandle, WorkerCompletion, WriteFailure};
 use yokai_types::{
     ConversationDecision as Decision, ConversationId, ConversationState,
-    CreateConversation, MAX_ACTIVE_RUNS, MessageId, PROGRESS_CAPACITY,
+    CreateConversation, FakeFailure, MAX_ACTIVE_RUNS, MessageId, PROGRESS_CAPACITY,
     ReplayCursor, ReplayPage, RunTicket, SubmitMessage,
 };
 
-use crate::fake::{Chunk, FakeModel};
+use crate::fake::FakeModel;
+use crate::Cancellation;
+
+pub use yokai_types::FakeOutcome as ModelOutcome;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub index: usize,
+    pub text: String,
+}
+
+pub(crate) fn send_progress(
+    progress: &mpsc::SyncSender<Chunk>, mut chunk: Chunk, deadline: Instant,
+    mut on_full: impl FnMut(),
+) -> Result<(), FakeFailure> {
+    const DRAIN_GRACE: Duration = Duration::from_millis(250);
+    let mut retry_before = None;
+    loop {
+        match progress.try_send(chunk) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(FakeFailure::ProgressDisconnected),
+            Err(mpsc::TrySendError::Full(returned)) => chunk = returned,
+        }
+        let now = Instant::now();
+        let end = *retry_before.get_or_insert_with(|| deadline.min(now + DRAIN_GRACE));
+        on_full();
+        // Keep the ordered chunk in the model worker while the reader drains.
+        thread::sleep(end.saturating_duration_since(now).min(Duration::from_millis(1)));
+        if Instant::now() >= end {
+            return Err(FakeFailure::ProgressFull);
+        }
+    }
+}
+
+/// Runs a model after durable Submit admission, outside the storage writer.
+pub trait ConversationModel: Send + Sync {
+    /// Emit ordered, bounded UTF-8 chunks without waiting past the deadline.
+    /// Return a terminal outcome when known, or None if interrupted before one is known.
+    fn run(
+        &self,
+        request: &SubmitMessage,
+        assistant_id: MessageId,
+        progress: &mpsc::SyncSender<Chunk>,
+        deadline: Instant,
+    ) -> Option<ModelOutcome>;
+
+    fn run_cancellable(
+        &self, request: &SubmitMessage, assistant_id: MessageId, progress: &mpsc::SyncSender<Chunk>,
+        deadline: Instant, cancellation: &Cancellation,
+    ) -> Option<ModelOutcome> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        self.run(request, assistant_id, progress, deadline)
+    }
+}
 
 pub struct ConversationRuntime {
     instance: Option<Instance>,
@@ -22,15 +77,23 @@ pub struct ConversationRuntime {
 struct Dispatch {
     closing: bool,
     panicked: bool,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<ModelWorker>,
+}
+
+struct ModelWorker {
+    handle: JoinHandle<()>,
+    #[cfg(windows)]
+    ticket: RunTicket,
+    #[cfg(windows)]
+    cancellation: Arc<Cancellation>,
 }
 
 impl Dispatch {
     fn reap(&mut self) {
         let mut index = 0;
         while index < self.workers.len() {
-            if self.workers[index].is_finished() {
-                self.panicked |= self.workers.swap_remove(index).join().is_err();
+            if self.workers[index].handle.is_finished() {
+                self.panicked |= self.workers.swap_remove(index).handle.join().is_err();
             } else {
                 index += 1;
             }
@@ -42,7 +105,7 @@ impl Dispatch {
 pub struct ConversationClient {
     store: StoreHandle,
     dispatch: Arc<Mutex<Dispatch>>,
-    model: FakeModel,
+    model: Arc<dyn ConversationModel>,
 }
 
 impl ConversationRuntime {
@@ -55,11 +118,12 @@ impl ConversationRuntime {
         Self::with_model(instance, FakeModel { test: Some(test) })
     }
 
-    fn with_model(instance: Instance, model: FakeModel) -> Self {
+    /// Use the selected model for newly admitted submissions.
+    pub fn with_model(instance: Instance, model: impl ConversationModel + 'static) -> Self {
         let client = ConversationClient {
             store: instance.store(),
             dispatch: Arc::new(Mutex::new(Dispatch::default())),
-            model,
+            model: Arc::new(model),
         };
         Self { instance: Some(instance), client, close_failed: false }
     }
@@ -85,7 +149,7 @@ impl ConversationRuntime {
         yokai_store::test_api::submit_message_fault(self.instance.as_ref().expect("test owner"), request, deadline, fault)?.wait(observation_deadline)
     }
 
-    /// Stop admission and join fake workers before closing the store. If a fake
+    /// Stop admission and join model workers before closing the store. If a
     /// worker misses the deadline, this owner retains the Instance for a later close.
     pub fn close(&mut self, deadline: Instant) -> Result<(), InstanceError> {
         if self.close_failed {
@@ -152,7 +216,7 @@ pub enum DispatchStop {
 pub enum Submission {
     Decision(Decision),
     Streaming { ticket: RunTicket, stream: Stream },
-    /// Durable acceptance is confirmed. The fake did not start; reopening will
+    /// Durable acceptance is confirmed. The model did not start; reopening will
     /// hold the run. A repeat of the command does not dispatch it.
     AcceptedWithoutDispatch { ticket: RunTicket, reason: DispatchStop },
 }
@@ -221,9 +285,27 @@ impl ConversationClient {
         drop(gate);
         Ok(match pending.wait(deadline)? {
             FakeAdmission::Accepted(worker) => self.start(worker, request, assistant_id, deadline),
-            // Duplicate and refusal decisions carry no authority to start a fake.
+            // Duplicate and refusal decisions carry no authority to start a model.
             FakeAdmission::Decision(decision) => Submission::Decision(decision),
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn cancel_run(&self, request: yokai_types::CancelRun, deadline: Instant) -> Result<Decision, ClientError> {
+        if self.dispatch().closing {
+            return Err(ClientError::Closing);
+        }
+        let (run, epoch) = (request.run_id, request.epoch);
+        let decision = self.store.cancel_run(request, deadline)?.wait(deadline)?;
+        if decision == (Decision::Cancelled { run_id: run }) {
+            let cancellation = self.dispatch().workers.iter()
+                .find(|worker| worker.ticket.run_id == run && worker.ticket.epoch == epoch)
+                .map(|worker| Arc::clone(&worker.cancellation));
+            if let Some(cancellation) = cancellation {
+                cancellation.cancel();
+            }
+        }
+        Ok(decision)
     }
 
     fn start(&self, completion_permit: WorkerCompletion, request: SubmitMessage, assistant_id: MessageId, deadline: Instant) -> Submission {
@@ -248,11 +330,18 @@ impl ConversationClient {
 
         let (chunks, progress) = mpsc::sync_channel(PROGRESS_CAPACITY);
         let (terminal, completion) = mpsc::sync_channel(1);
-        let model = self.model.clone();
-        let worker = thread::Builder::new().name(format!("yokai-fake-{}", ticket.run_id)).spawn(move || {
-            let outcome = model.run(&request, assistant_id, &chunks, deadline);
+        let model = Arc::clone(&self.model);
+        let cancellation = Arc::new(Cancellation::default());
+        let control = Arc::clone(&cancellation);
+        let worker = thread::Builder::new().name(format!("yokai-model-{}", ticket.run_id)).spawn(move || {
+            let outcome = model.run_cancellable(&request, assistant_id, &chunks, deadline, &control);
             drop(chunks);
-            let Some(outcome) = outcome else { return; };
+            let Some(outcome) = outcome else {
+                if control.is_cancelled() {
+                    let _ = terminal.send(Ok(Decision::Cancelled { run_id: ticket.run_id }));
+                }
+                return;
+            };
             let result = completion_permit.submit(outcome, deadline).and_then(|pending| pending.wait(deadline));
             #[cfg(all(windows, feature = "test-api"))]
             if result.is_ok() { crate::local_runtime::test_api::event("writer-confirmed"); }
@@ -260,7 +349,13 @@ impl ConversationClient {
         });
         match worker {
             Ok(worker) => {
-                gate.workers.push(worker);
+                gate.workers.push(ModelWorker {
+                    handle: worker,
+                    #[cfg(windows)]
+                    ticket,
+                    #[cfg(windows)]
+                    cancellation,
+                });
                 Submission::Streaming { ticket, stream: Stream { progress, completion: PendingCompletion(completion) } }
             }
             Err(_) => Submission::AcceptedWithoutDispatch { ticket, reason: DispatchStop::WorkerUnavailable },

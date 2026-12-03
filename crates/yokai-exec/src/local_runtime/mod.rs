@@ -284,7 +284,16 @@ pub fn run(instance: Instance, control: &Path, config: &Enrollment) -> Result<()
     };
     #[cfg(feature = "test-api")]
     test_api::bind(control, &epoch)?;
+    #[cfg(not(feature = "ollama-desktop"))]
     let mut owner = ConversationRuntime::new(instance);
+    #[cfg(feature = "ollama-desktop")]
+    let mut owner = {
+        let name = option_env!("YOKAI_OLLAMA_MODEL")
+            .ok_or_else(|| invalid("the Ollama desktop runtime needs a build-time YOKAI_OLLAMA_MODEL"))?;
+        let model = crate::ollama::OllamaModel::new(([127, 0, 0, 1], 11434).into(), name)?;
+        println!("MODEL local-ollama {name:?}");
+        ConversationRuntime::with_model(instance, model)
+    };
     let pin = ImagePin::open(&config.peer_image, &config.peer_sha256)?;
     if !config.instance.is_empty() && config.instance != epoch.instance {
         return Err(invalid("unexpected Instance identity").into());

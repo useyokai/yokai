@@ -3,15 +3,19 @@
 //! This crate must not depend on a specific engine; execution records stay owned by
 //! `yokai-store`.
 #![forbid(unsafe_code)]
+
+mod cancellation;
+pub use cancellation::Cancellation;
 mod conversation;
 mod fake;
 pub use conversation::{
-    ClientError, ConversationClient, ConversationRuntime, DispatchStop, PendingCompletion, Stream,
-    StreamError, Submission,
+    Chunk, ClientError, ConversationClient, ConversationModel, ConversationRuntime, DispatchStop,
+    ModelOutcome, PendingCompletion, Stream, StreamError, Submission,
 };
-pub use fake::Chunk;
 #[cfg(windows)]
 pub mod local_runtime;
+#[cfg(feature = "ollama")]
+pub mod ollama;
 
 #[cfg(feature = "test-api")]
 pub mod test_api {

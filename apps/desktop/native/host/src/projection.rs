@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use yokai_desktop_contract::*;
+#[cfg(any(windows, test))]
+use yokai_ipc::RunStatus;
 use crate::{commands::Action, intent::{id, Intent, Phase, Record}};
 
 pub const VIEW_MAX: usize = 64 * 1024;
@@ -57,14 +59,24 @@ pub struct BridgeState {
     pub(crate) restart_waiting: bool,
     independent_stop_required: bool,
     tray_refresh_pending: bool,
+    cancel: CancelSlot,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum CancelSlot {
+    #[default]
+    Closed,
+    Ready,
+    Requested,
+    Completed { submit: String, clicked: bool },
 }
 
 impl BridgeState {
     pub fn new(has_runtime: bool, draft: String, pending: Option<PendingIntent>) -> Self {
         Self { view: ViewSnapshot { setup: None, generation: "0".into(), epoch: None, revision: "0".into(), connection: ConnectionState::Disconnected,
-            availability: Availability { connect: false, submit: false, reconcile: false, save_draft: false,
-                create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None },
-            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, reconnecting: false, restart_waiting: false, independent_stop_required: false, tray_refresh_pending: false }
+            availability: Availability { connect: false, submit: false, cancel: false, reconcile: false, save_draft: false,
+                create_instance: false, check_setup: false }, draft, conversation: None, pending, failure: None, cancel_already_completed: false },
+            queued: None, busy: false, closing: false, fatal: false, native_ready: false, has_runtime, auto_connect: false, connected: false, generation: 0, revision: 0, response:None, io_inflight:false, quit_pending: false, reconnecting: false, restart_waiting: false, independent_stop_required: false, tray_refresh_pending: false, cancel: CancelSlot::Closed }
     }
 
     pub fn mark_native_ready(&mut self) -> Result<bool, String> {
@@ -120,9 +132,60 @@ impl BridgeState {
             check_setup: idle && self.view.setup == Some(SetupState::Interrupted),
             connect: runtime_idle && !self.connected,
             submit: runtime_idle && self.connected && self.view.pending.is_none() && self.view.failure.is_none() && self.view.conversation.as_ref().is_none_or(|c| c.at_history_end),
+            cancel: self.cancel == CancelSlot::Ready && self.busy && self.can_receive_cancel(),
             reconcile: runtime_idle && self.connected && self.view.conversation.is_some(),
             save_draft: runtime_idle,
         }
+    }
+
+    fn can_receive_cancel(&self) -> bool {
+        self.native_ready && self.connected && !self.closing && !self.fatal && !self.quit_pending
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn arm_cancel(&mut self) {
+        self.cancel = CancelSlot::Ready;
+    }
+
+    pub(crate) fn request_cancel(&mut self, submit: &str) -> Result<(), String> {
+        if self.can_receive_cancel()
+            && let CancelSlot::Completed { submit: completed, clicked } = &mut self.cancel
+            && completed.as_str() == submit
+        {
+            *clicked = true;
+            // If replay is still publishing this completion, show the notice after it resolves the intent.
+            self.view.cancel_already_completed |= self.view.pending.is_none();
+            return Ok(());
+        }
+        if !self.availability().cancel || self.view.pending.as_ref().is_none_or(|p| p.submit_command_id != submit) {
+            return Err("Cancel is no longer available for this turn.".into());
+        }
+        self.cancel = CancelSlot::Requested;
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn take_cancel(&mut self, terminal: Option<RunStatus>) -> bool {
+        if self.cancel == CancelSlot::Requested {
+            self.cancel = CancelSlot::Closed;
+            return true;
+        }
+        if terminal.is_some() && !matches!(self.cancel, CancelSlot::Completed { .. }) {
+            self.cancel = match (terminal, self.view.pending.as_ref()) {
+                (Some(RunStatus::Completed), Some(pending)) => CancelSlot::Completed {
+                    submit: pending.submit_command_id.clone(),
+                    clicked: false,
+                },
+                _ => CancelSlot::Closed,
+            };
+        }
+        false
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn finish_cancel(&mut self, already_completed: bool) {
+        self.view.cancel_already_completed = self.view.pending.is_none()
+            && (already_completed || matches!(self.cancel, CancelSlot::Completed { clicked: true, .. }));
     }
 
     pub fn snapshot(&self) -> Result<ViewSnapshot, String> {
@@ -145,7 +208,7 @@ impl BridgeState {
             Action::CheckSetup => allowed.check_setup,
             Action::Shutdown => (self.connected || self.restart_waiting || self.independent_stop_required)
                 && self.can_shutdown(),
-            Action::Snapshot => false,
+            Action::Snapshot | Action::Cancel(_) => false,
         };
         if !eligible || self.queued.is_some() { return Err("Action is not currently available.".into()); }
         if matches!(action, Action::Connect | Action::TrayRefresh | Action::Shutdown | Action::CreateInstance | Action::CheckSetup) {
@@ -153,6 +216,10 @@ impl BridgeState {
         }
         self.reconnecting = matches!(action, Action::Connect | Action::TrayRefresh);
         match action {
+            Action::Submit(_) => {
+                self.cancel = CancelSlot::Closed;
+                self.view.cancel_already_completed = false;
+            }
             Action::Connect => self.view.connection = ConnectionState::Connecting,
             Action::TrayRefresh => {
                 self.tray_refresh_pending = false;
@@ -166,8 +233,10 @@ impl BridgeState {
     }
 
     fn can_shutdown(&self) -> bool {
+        // A held turn is durable and its restoration record survives shutdown.
         self.native_ready && !self.busy && self.response.is_none() && !self.closing
-            && !self.fatal && !self.quit_pending && self.view.pending.is_none()
+            && !self.fatal && !self.quit_pending
+            && self.view.pending.as_ref().is_none_or(|intent| matches!(intent.phase, IntentPhase::Held))
     }
 
     /// Returns whether the existing worker needs to be woken for Shutdown.
@@ -196,6 +265,9 @@ impl BridgeState {
             return;
         }
         self.busy = false;
+        if !matches!(self.cancel, CancelSlot::Completed { .. }) {
+            self.cancel = CancelSlot::Closed;
+        }
         if std::mem::take(&mut self.reconnecting) && std::mem::take(&mut self.quit_pending) {
             if self.request_quit().is_err() {
                 self.fail(FailureKind::ShutdownUnconfirmed, WriteCertainty::Unknown, false);
@@ -249,6 +321,7 @@ impl BridgeState {
         None
     }
     pub fn close(&mut self) {
+        self.cancel = CancelSlot::Closed;
         self.quit_pending = false;
         self.reconnecting = false;
         self.tray_refresh_pending = false;
@@ -256,9 +329,10 @@ impl BridgeState {
         if let Some(waker)=self.response_ready(Err("Desktop is closing; preserve original intent.".into())) { waker.wake(); }
     }
     pub fn fail(&mut self, kind: FailureKind, certainty: WriteCertainty, fatal: bool) {
+        self.cancel = CancelSlot::Closed;
         self.quit_pending = false;
         self.reconnecting = false;
-        let certainty=if self.view.pending.as_ref().is_some_and(|p|matches!(p.phase,IntentPhase::Accepted|IntentPhase::Held|IntentPhase::CompletionUnknown))
+        let certainty=if self.view.pending.as_ref().is_some_and(|p|matches!(p.phase,IntentPhase::Accepted|IntentPhase::Held|IntentPhase::CompletionUnknown|IntentPhase::CancellationUnconfirmed))
             || self.view.failure.as_ref().is_some_and(|f|matches!(f.write_certainty,WriteCertainty::DurablyAccepted)) {
             WriteCertainty::DurablyAccepted
         } else { certainty };
@@ -274,6 +348,7 @@ pub fn pending(instance: &str, i: &Intent) -> PendingIntent {
     let phase = match i.phase {
         Phase::Prepared | Phase::Creating => IntentPhase::CreatingConversation,
         Phase::Created | Phase::Submitting => IntentPhase::SubmittingMessage,
+        Phase::Accepted if i.cancel.is_some() => IntentPhase::CancellationUnconfirmed,
         Phase::Accepted => IntentPhase::Accepted, Phase::Unknown => IntentPhase::AcceptanceUnknown,
         Phase::Held => IntentPhase::Held, Phase::Rejected => IntentPhase::DefinitelyRejected,
     };
@@ -286,6 +361,7 @@ pub struct Replay {
     pub after: i64,
     pub runs: BTreeMap<i64, (String, String)>,
     pub completed_runs: BTreeSet<i64>,
+    pub cancelled_runs: BTreeSet<i64>,
     pub held_runs: BTreeSet<i64>,
     pub failed_runs: BTreeSet<i64>,
     pages: usize,
@@ -298,7 +374,7 @@ pub struct Replay {
 impl Replay {
     pub fn new(conversation: String) -> Self {
         Self { view: ConversationView { conversation_id: conversation, committed: Vec::new(), history_cursor: None, at_history_end: false }, after: 0,
-            runs: BTreeMap::new(), completed_runs: BTreeSet::new(), held_runs: BTreeSet::new(), failed_runs: BTreeSet::new(), pages: 0, events: 0, bytes: 0, created: false, message_ids: BTreeSet::new() }
+            runs: BTreeMap::new(), completed_runs: BTreeSet::new(), cancelled_runs: BTreeSet::new(), held_runs: BTreeSet::new(), failed_runs: BTreeSet::new(), pages: 0, events: 0, bytes: 0, created: false, message_ids: BTreeSet::new() }
     }
 
     pub fn page(&mut self, events: Vec<yokai_ipc::Event>, after: i64, has_more: bool) -> Result<(), String> {
@@ -321,12 +397,20 @@ impl Replay {
                     let assistant = event.message.ok_or("Missing assistant identity.")?; id(&assistant)?;
                     let reply = event.text.ok_or("Missing committed reply.")?;
                     let (message_id,prompt) = self.runs.get(&event.run).ok_or("Completion without original submission.")?;
-                    if !self.message_ids.insert(assistant) || !self.completed_runs.insert(event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) { return Err("Duplicate or contradictory completion.".into()); }
-                    self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply });
+                    if !self.message_ids.insert(assistant) || !self.completed_runs.insert(event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) || self.cancelled_runs.contains(&event.run) { return Err("Duplicate or contradictory completion.".into()); }
+                    self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: Some(reply) });
                 }
-                "failed" | "held" if self.created && self.runs.contains_key(&event.run) && event.message.is_none() && event.text.is_none() => {
-                    if self.completed_runs.contains(&event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) { return Err("Contradictory terminal replay.".into()); }
-                    if event.kind=="held" { self.held_runs.insert(event.run); } else { self.failed_runs.insert(event.run); }
+                "failed" | "held" | "cancelled" if self.created && event.message.is_none() && event.text.is_none() => {
+                    let (message_id, prompt) = self.runs.get(&event.run).ok_or("Terminal event without submission.")?;
+                    if self.completed_runs.contains(&event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) || self.cancelled_runs.contains(&event.run) { return Err("Contradictory terminal replay.".into()); }
+                    match event.kind.as_str() {
+                        "held" => { self.held_runs.insert(event.run); }
+                        "failed" => { self.failed_runs.insert(event.run); }
+                        _ => {
+                            self.cancelled_runs.insert(event.run);
+                            self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: None });
+                        }
+                    }
                 }
                 _ => return Err("Unknown or inconsistent replay event.".into()),
             }
@@ -350,6 +434,99 @@ mod tray_refresh_tests {
         state.view.connection = ConnectionState::Connected;
         state.view.epoch = Some("1".into());
         state
+    }
+
+    #[test]
+    fn cancel_admission_is_bound_to_one_accepted_submit() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(state.request_cancel("another submit").is_err());
+        assert!(state.request_cancel(&submit).is_ok());
+        assert!(state.matches(ticket));
+        assert!(state.request_cancel(&submit).is_err());
+        assert!(state.take_cancel(Some(RunStatus::Completed)));
+        assert!(!state.take_cancel(None));
+        assert!(!state.snapshot().unwrap().availability.cancel);
+    }
+
+    fn accepted_cancel_target() -> (BridgeState, Ticket, String) {
+        let mut state = connected();
+        let ticket = state.reserve(Action::Submit("prompt".into())).unwrap();
+        state.queued.take();
+        let mut record = Record::empty(yokai_types::InstanceId::from_bytes([1; 16]).to_string());
+        record.begin("prompt".into()).unwrap();
+        let intent = record.intent.as_mut().unwrap();
+        intent.phase = Phase::Accepted;
+        intent.accepted_run = Some(2);
+        state.view.pending = Some(pending(&record.instance, intent));
+        state.arm_cancel();
+        (state, ticket, intent.submit_command.clone())
+    }
+
+    #[test]
+    fn late_cancel_during_replay_accepts_only_the_completed_submit() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
+        assert!(state.request_cancel("another submit").is_err());
+        assert!(state.request_cancel(&submit).is_ok());
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
+        assert!(state.matches(ticket));
+        assert!(!state.take_cancel(None));
+        state.view.pending = None;
+        state.finish_cancel(false);
+        assert!(state.snapshot().unwrap().cancel_already_completed);
+    }
+
+    #[test]
+    fn late_cancel_after_replay_returns_the_completed_view() {
+        let (mut state, ticket, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
+        state.view.pending = None;
+        state.finish_cancel(false);
+        state.complete_action(ticket);
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
+        assert!(state.request_cancel(&submit).is_ok());
+        let view = state.snapshot().unwrap();
+        assert!(view.cancel_already_completed);
+        assert!(!view.availability.cancel);
+        assert!(state.request_cancel("another submit").is_err());
+        state.reserve(Action::Submit("next prompt".into())).unwrap();
+        assert!(state.request_cancel(&submit).is_err());
+        assert!(!state.snapshot().unwrap().cancel_already_completed);
+    }
+
+    #[test]
+    fn late_cancel_does_not_hide_definite_or_transport_failure() {
+        let (mut state, _, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Failed)));
+        assert!(state.request_cancel(&submit).is_err());
+
+        let (mut state, _, submit) = accepted_cancel_target();
+        assert!(!state.take_cancel(Some(RunStatus::Completed)));
+        assert!(state.request_cancel(&submit).is_ok());
+        state.fail(FailureKind::Transport, WriteCertainty::Unknown, false);
+        assert!(state.request_cancel(&submit).is_err());
+        let view = state.snapshot().unwrap();
+        assert!(view.failure.is_some());
+        assert!(!view.cancel_already_completed);
+    }
+
+    #[test]
+    fn cancelled_replay_preserves_only_the_submitted_prompt() {
+        use yokai_ipc::Event;
+        let mut replay = Replay::new(yokai_types::InstanceId::from_bytes([1; 16]).to_string());
+        let user = yokai_types::MessageId::from_bytes([2; 16]).to_string();
+        let assistant = yokai_types::MessageId::from_bytes([3; 16]).to_string();
+        let event = |sequence, run, kind: &str, message, text| Event { sequence, run, kind: kind.into(), message, text };
+        replay.page(vec![
+            event(1, 1, "created", None, None),
+            event(2, 2, "submitted", Some(user.clone()), Some("prompt".into())),
+            event(3, 2, "cancelled", None, None),
+        ], 3, true).unwrap();
+        let [saved] = replay.view.committed.as_slice() else { panic!("expected the original prompt"); };
+        assert_eq!(saved.message_id, user);
+        assert_eq!(saved.prompt, "prompt");
+        assert_eq!(saved.reply, None);
+        assert!(replay.page(vec![event(4, 2, "completed", Some(assistant), Some("late".into()))], 4, false).is_err());
     }
 
     #[test]

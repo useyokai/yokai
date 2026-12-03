@@ -11,6 +11,7 @@ export const pendingLabel: Record<IntentPhase, string> = {
   acceptance_unknown: 'Message acceptance unconfirmed',
   accepted: 'Message accepted',
   completion_unknown: 'Response completion unconfirmed',
+  cancellation_unconfirmed: 'Cancellation unconfirmed',
   definitely_rejected: 'Message rejected',
   held: 'Work held',
 };
