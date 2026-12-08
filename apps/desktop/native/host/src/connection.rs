@@ -207,6 +207,37 @@ impl From<IoError> for Failure {
     fn from(e: IoError) -> Self { Self { kind: if matches!(e, IoError::Deadline) { FailureKind::Timeout } else { FailureKind::Transport }, retained: matches!(e, IoError::PendingRetained) } }
 }
 
+#[derive(Clone, Copy)]
+enum CancelOutcome {
+    Terminal(RunStatus),
+    Stale,
+}
+
+fn cancel_outcome(reply: Reply, accepted_run: i64) -> Result<CancelOutcome, Failure> {
+    match reply {
+        Reply::Decision { code, run: Some(run), state: Some(RunStatus::Cancelled) }
+            if code == "cancelled" && run == accepted_run => Ok(CancelOutcome::Terminal(RunStatus::Cancelled)),
+        Reply::Decision { code, run: Some(run), state: Some(RunStatus::Completed) }
+            if code == "already_completed" && run == accepted_run => Ok(CancelOutcome::Terminal(RunStatus::Completed)),
+        Reply::Decision { code, run: None, state: None } if code == "stale_run" => Ok(CancelOutcome::Stale),
+        _ => Err(Failure::transport()),
+    }
+}
+
+fn settle_submit(
+    terminal: Option<RunStatus>, cancel_sent: bool, cancel_result: Option<CancelOutcome>,
+) -> Result<Option<bool>, Failure> {
+    match (terminal, cancel_result) {
+        (Some(state), Some(CancelOutcome::Terminal(outcome))) if outcome == state =>
+            Ok(Some(state == RunStatus::Completed)),
+        // A timeout can settle the same Submit before its queued Cancel reaches the store.
+        (Some(RunStatus::Failed), Some(CancelOutcome::Stale)) => Ok(Some(false)),
+        (Some(_), Some(_)) => Err(Failure::transport()),
+        (Some(_), None) if !cancel_sent => Ok(Some(false)),
+        _ => Ok(None),
+    }
+}
+
 impl Worker {
     fn certainty(&self) -> WriteCertainty {
         self.operation.certainty(self.store.as_ref().and_then(|s|s.value.intent.as_ref()))
@@ -615,7 +646,7 @@ impl Worker {
         let end=Instant::now()+Duration::from_secs(18);
         let mut accepted=None; let mut progress_index=None;
         let mut cancel = None;
-        let mut cancel_outcome = None;
+        let mut cancel_result = None;
         let mut terminal = None;
         loop {
             if Instant::now() >= end { return Err(IoError::Deadline.into()); }
@@ -623,24 +654,17 @@ impl Worker {
                 let run = accepted.ok_or_else(Failure::transport)?;
                 cancel = Some(self.send_cancel(run, ticket)?);
             }
-            if let Some(state) = terminal
-                && (cancel.is_none() || cancel_outcome.is_some())
-            {
-                if cancel_outcome.is_some_and(|outcome| outcome != state) { return Err(Failure::transport()); }
+            if let Some(already_completed) = settle_submit(terminal, cancel.is_some(), cancel_result)? {
                 self.reconcile(ticket)?;
-                return self.publish(ticket, |s| s.finish_cancel(cancel_outcome == Some(RunStatus::Completed)));
+                return self.publish(ticket, |s| s.finish_cancel(already_completed));
             }
             if !self.reply_available()? {
                 thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(5)));
                 continue;
             }
             let (sequence, reply) = self.receive_frame(end)?;
-            if cancel.as_ref().is_some_and(|(id, _)| *id == sequence) && cancel_outcome.is_none() {
-                cancel_outcome = Some(match reply {
-                    Reply::Decision { code, run, state: Some(RunStatus::Cancelled) } if code == "cancelled" && run == accepted => RunStatus::Cancelled,
-                    Reply::Decision { code, run, state: Some(RunStatus::Completed) } if code == "already_completed" && run == accepted => RunStatus::Completed,
-                    _ => return Err(Failure::transport()),
-                });
+            if cancel.as_ref().is_some_and(|(id, _)| *id == sequence) && cancel_result.is_none() {
+                cancel_result = Some(cancel_outcome(reply, accepted.ok_or_else(Failure::transport)?)?);
                 continue;
             }
             if sequence != request || terminal.is_some() { return Err(Failure::transport()); }
@@ -802,6 +826,25 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_cancel_settles_only_with_the_original_failed_submit() {
+        let failed = Some(RunStatus::Failed);
+        let settle = |terminal, outcome| settle_submit(terminal, true, outcome).map_err(|error| error.kind);
+
+        // Either receipt may arrive first. Neither one can settle the turn alone.
+        assert_eq!(settle(failed, None).unwrap(), None);
+        let stale = cancel_outcome(Reply::Decision { code: "stale_run".into(), run: None, state: None }, 7)
+            .map_err(|error| error.kind).expect("a stale Cancel must wait for the original Submit outcome");
+        assert_eq!(settle(None, Some(stale)).unwrap(), None);
+        assert_eq!(settle(failed, Some(stale)).unwrap(), Some(false));
+
+        for state in [RunStatus::Open, RunStatus::Completed, RunStatus::Cancelled] {
+            assert!(matches!(settle(Some(state), Some(stale)), Err(FailureKind::Transport)));
+        }
+        let wrong_run = Reply::Decision { code: "cancelled".into(), run: Some(8), state: Some(RunStatus::Cancelled) };
+        assert!(cancel_outcome(wrong_run, 7).is_err());
+    }
 
     #[test]
     fn only_settled_preflight_transport_failures_allow_shutdown_refresh() {
