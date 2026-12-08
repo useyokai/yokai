@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use yokai_types::{AssistantResponse, FakeFailure, MAX_CHUNK_BYTES, MAX_RESPONSE_BYTES, MessageId, SubmitMessage};
 
-use crate::{Cancellation, Chunk, ConversationModel, ModelOutcome, conversation::send_progress};
+use crate::{Cancellation, Chunk, ConversationModel, ModelOutcome, conversation::{DIRECT_INSTRUCTIONS_REVISION, send_progress}};
 
 // A single JSON event can escape every response byte and include metadata.
 const MAX_EVENT_BYTES: u64 = (6 * MAX_RESPONSE_BYTES + 16 * 1024) as u64;
@@ -80,6 +80,12 @@ impl OllamaModel {
 }
 
 impl ConversationModel for OllamaModel {
+    fn agent_revision(&self) -> Option<yokai_store::AgentRevision> {
+        Some(yokai_store::AgentRevision::for_model(
+            DIRECT_INSTRUCTIONS_REVISION, "ollama", &self.endpoint.to_string(), &self.model,
+        ))
+    }
+
     fn run(
         &self,
         request: &SubmitMessage,
@@ -95,8 +101,11 @@ impl ConversationModel for OllamaModel {
         deadline: Instant, cancellation: &Cancellation,
     ) -> Option<ModelOutcome> {
         let result = self.chat(request.text(), assistant_id, progress, deadline, cancellation);
-        if cancellation.is_cancelled() || Instant::now() >= deadline {
+        if cancellation.is_cancelled() {
             return None;
+        }
+        if Instant::now() >= deadline {
+            return Some(ModelOutcome::Failed(FakeFailure::Adapter));
         }
         Some(match result {
             Ok(response) => ModelOutcome::Response(response),

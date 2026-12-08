@@ -6,7 +6,7 @@ pub use connection::{StoreError, ConnectionSettings, SqliteRuntime, MIN_SQLITE_V
 pub(crate) use connection::{create_file, init_connection, foreign_key_violations};
 mod runtime;
 mod durable;
-pub use durable::{CommandRequest,InvalidCommand,AcceptOutcome,PendingCommand};
+pub use durable::{AgentRevision,CommandRequest,InvalidCommand,AcceptOutcome,PendingCommand};
 mod conversation;
 pub use conversation::{FakeAdmission, PendingConversation, PendingFakeRun, WorkerCompletion};
 mod startup;

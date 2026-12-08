@@ -7,7 +7,7 @@ use yokai_types::{
     SubmitMessage,
 };
 
-use crate::conversation::{Chunk, ConversationModel, send_progress};
+use crate::conversation::{Chunk, ConversationModel, DIRECT_INSTRUCTIONS_REVISION, send_progress};
 
 #[derive(Default)]
 pub(crate) struct FakeModel {
@@ -16,6 +16,12 @@ pub(crate) struct FakeModel {
 }
 
 impl ConversationModel for FakeModel {
+    fn agent_revision(&self) -> Option<yokai_store::AgentRevision> {
+        Some(yokai_store::AgentRevision::for_model(
+            DIRECT_INSTRUCTIONS_REVISION, "fake", "built-in", "deterministic-v1",
+        ))
+    }
+
     fn run(
         &self,
         request: &SubmitMessage,

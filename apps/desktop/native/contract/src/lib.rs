@@ -96,6 +96,10 @@ pub struct CommittedTurn {
     pub message_id: String,
     pub prompt: String,
     pub reply: Option<String>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +110,8 @@ pub struct ConversationView {
     pub committed: Vec<CommittedTurn>,
     pub history_cursor: Option<String>,
     pub at_history_end: bool,
+    #[serde(default)]
+    pub history_trimmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

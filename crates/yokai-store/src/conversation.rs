@@ -8,7 +8,7 @@ use yokai_types::{
     ReplayCursor, ReplayPage, RunState, RunTicket, SubmitMessage,
 };
 
-use crate::{AcceptOutcome, CommandRequest, PendingWrite, StoreHandle, WriteFailure, durable};
+use crate::{AcceptOutcome, AgentRevision, CommandRequest, PendingWrite, StoreHandle, WriteFailure, durable};
 
 const CREATE: &str = "conversation.create";
 const SUBMIT: &str = "conversation.submit";
@@ -75,7 +75,7 @@ impl WorkerCompletion {
 
 pub(crate) enum ConversationWrite {
     Create(CreateConversation),
-    Submit(SubmitMessage),
+    Submit(SubmitMessage, Option<AgentRevision>),
     Cancel(CancelRun),
     Complete(CompleteFakeRun),
     CompleteWorker(CompleteFakeRun),
@@ -85,7 +85,7 @@ impl ConversationWrite {
     pub(crate) fn apply(&self, conn: &Connection, instance_id: InstanceId) -> rusqlite::Result<(Decision, bool)> {
         match self {
             Self::Create(request) => create(conn, request),
-            Self::Submit(request) => submit(conn, instance_id, request),
+            Self::Submit(request, revision) => submit(conn, instance_id, request, revision.as_ref()),
             Self::Cancel(request) => cancel(conn, request),
             Self::Complete(request) => complete(conn, instance_id, request, false),
             Self::CompleteWorker(request) => complete(conn, instance_id, request, true),
@@ -118,7 +118,9 @@ fn create(conn: &Connection, request: &CreateConversation) -> rusqlite::Result<(
     Ok((Decision::Created { run_id }, true))
 }
 
-fn submit(conn: &Connection, instance_id: InstanceId, request: &SubmitMessage) -> rusqlite::Result<(Decision, bool)> {
+fn submit(
+    conn: &Connection, instance_id: InstanceId, request: &SubmitMessage, revision: Option<&AgentRevision>,
+) -> rusqlite::Result<(Decision, bool)> {
     let id = request.conversation_id.as_bytes().as_slice();
     let command = CommandRequest::new(request.command_id.clone(), SUBMIT, CONVERSATION_OP_VERSION, &request.canonical_payload())
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -159,6 +161,10 @@ fn submit(conn: &Connection, instance_id: InstanceId, request: &SubmitMessage) -
     }
 
     let (run_id, epoch) = durable::insert(conn, &command)?;
+    if let Some(revision) = revision {
+        changed_one(conn.execute("UPDATE runs SET agent_revision=?2 WHERE run_id=?1",
+            params![run_id, revision.as_str()])?)?;
+    }
     conn.execute("INSERT INTO conversation_runs VALUES(?1,?2,1)", params![run_id, id])?;
     insert_message(conn, run_id, request.message_id, "user", request.text())?;
     admit_records(conn, run_id, epoch, FAKE)?;

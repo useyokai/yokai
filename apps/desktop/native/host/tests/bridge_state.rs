@@ -136,6 +136,78 @@ fn accepted_submission_is_not_a_committed_turn() {
 }
 
 #[test]
+fn replay_keeps_a_bounded_preview_of_a_maximum_size_reply() {
+    use yokai_desktop::{intent::Record, projection::{reconciled, VIEW_MAX}};
+    use yokai_types::MAX_RESPONSE_BYTES;
+
+    let conversation = ConversationId::from_bytes([0x33; 16]).to_string();
+    let mut replay = Replay::new(conversation);
+    let message = MessageId::from_bytes([0x11; 16]).to_string();
+    let reply = "🙂".repeat(MAX_RESPONSE_BYTES / 4);
+    replay.page(vec![
+        Event { sequence: 1, run: 1, kind: "created".into(), message: None, text: None },
+        Event { sequence: 2, run: 2, kind: "submitted".into(), message: Some(message.clone()), text: Some("hello".into()) },
+        Event { sequence: 3, run: 2, kind: "completed".into(), message: Some(MessageId::from_bytes([0x22; 16]).to_string()), text: Some(reply.clone()) },
+    ], 3, false).unwrap();
+    assert!(replay.completed_runs.contains(&2));
+    let record = Record::empty(InstanceId::from_bytes([0x44; 16]).to_string());
+    let view = reconciled(&BridgeState::new(true, String::new(), None).view, &record, replay.view).unwrap();
+    assert!(yokai_ipc::encode(&view, VIEW_MAX - 1024).is_ok());
+    let history = view.conversation.unwrap();
+    assert!(history.at_history_end);
+    let [turn] = history.committed.as_slice() else { panic!("expected the latest turn"); };
+    assert_eq!(turn.message_id, message);
+    assert_eq!(turn.prompt, "hello");
+    let preview = turn.reply.as_deref().unwrap();
+    assert!(turn.truncated);
+    assert!(!preview.is_empty() && preview.len() < reply.len() && reply.starts_with(preview));
+}
+
+#[test]
+fn failed_replay_keeps_the_prompt_as_a_terminal_turn() {
+    let mut replay = Replay::new(ConversationId::from_bytes([0x33; 16]).to_string());
+    let message = MessageId::from_bytes([0x11; 16]).to_string();
+    replay.page(vec![
+        Event { sequence: 1, run: 1, kind: "created".into(), message: None, text: None },
+        Event { sequence: 2, run: 2, kind: "submitted".into(), message: Some(message.clone()), text: Some("original".into()) },
+        Event { sequence: 3, run: 2, kind: "failed".into(), message: None, text: None },
+    ], 3, false).unwrap();
+    assert!(replay.failed_runs.contains(&2));
+    let [turn] = replay.view.committed.as_slice() else { panic!("expected the failed turn"); };
+    assert_eq!(turn.message_id, message);
+    assert_eq!(turn.prompt, "original");
+    assert!(turn.failed);
+    assert!(turn.reply.is_none());
+}
+
+#[test]
+fn replay_omits_older_turns_when_the_escaped_view_would_exceed_its_budget() {
+    use yokai_desktop::{intent::Record, projection::{reconciled, VIEW_MAX}};
+
+    let mut replay = Replay::new(ConversationId::from_bytes([0x33; 16]).to_string());
+    let message = |id| MessageId::from_bytes([id; 16]).to_string();
+    let reply = "\"🙂\n".repeat(6000);
+    replay.page(vec![
+        Event { sequence: 1, run: 1, kind: "created".into(), message: None, text: None },
+        Event { sequence: 2, run: 2, kind: "submitted".into(), message: Some(message(1)), text: Some("first".into()) },
+        Event { sequence: 3, run: 2, kind: "completed".into(), message: Some(message(2)), text: Some(reply.clone()) },
+        Event { sequence: 4, run: 3, kind: "submitted".into(), message: Some(message(3)), text: Some("latest".into()) },
+        Event { sequence: 5, run: 3, kind: "completed".into(), message: Some(message(4)), text: Some(reply.clone()) },
+    ], 5, false).unwrap();
+    assert_eq!(replay.completed_runs.len(), 2);
+    let mut record = Record::empty(InstanceId::from_bytes([0x44; 16]).to_string());
+    record.draft = "d".repeat(8192);
+    let view = reconciled(&BridgeState::new(true, String::new(), None).view, &record, replay.view).unwrap();
+    assert!(yokai_ipc::encode(&view, VIEW_MAX - 1024).is_ok());
+    let history = view.conversation.unwrap();
+    assert!(history.at_history_end && history.history_trimmed);
+    let [turn] = history.committed.as_slice() else { panic!("expected the latest turn"); };
+    assert_eq!(turn.message_id, message(3));
+    assert_eq!(turn.reply.as_deref(), Some(reply.as_str()));
+    assert!(!turn.truncated);
+}
+
+#[test]
 fn replay_requires_completion_within_the_page_bound() {
     let mut replay=Replay::new(ConversationId::from_bytes([0x33; 16]).to_string());
     replay.page(vec![Event {sequence:1,run:1,kind:"created".into(),message:None,text:None}],1,true).unwrap();
@@ -152,8 +224,8 @@ fn combined_view_is_validated_before_retiring_original_intent() {
     use yokai_desktop_contract::{ConversationView,CommittedTurn};
     let mut record=Record::empty(InstanceId::from_bytes([0x11; 16]).to_string()); record.begin("original".into()).unwrap();
     let original=record.bytes().unwrap();
-    let mut next=record.clone(); next.intent=None; next.draft="d".repeat(16384);
-    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:Some("r".repeat(48000))}],history_cursor:Some("3".into()),at_history_end:true};
+    let mut next=record.clone(); next.intent=None; next.draft="\0".repeat(16384);
+    let history=ConversationView {conversation_id:record.conversation.clone().unwrap(),committed:vec![CommittedTurn {message_id:MessageId::from_bytes([0x22; 16]).to_string(),prompt:"p".repeat(16000),reply:Some("r".repeat(48000)),failed:false,truncated:false}],history_cursor:Some("3".into()),at_history_end:true,history_trimmed:false};
     assert!(yokai_ipc::encode(&history,VIEW_MAX).is_ok());
     assert!(reconciled(&BridgeState::new(true,String::new(),None).view,&next,history).is_err());
     assert_eq!(record.bytes().unwrap(),original);
@@ -169,6 +241,7 @@ fn restored_conversation_queues_one_connect_at_native_readiness() {
         committed: Vec::new(),
         history_cursor: None,
         at_history_end: false,
+        history_trimmed: false,
     });
 
     assert!(state.queued.is_none());

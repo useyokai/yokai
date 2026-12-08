@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use yokai_store::{FakeAdmission, Instance, InstanceError, ReadError, StoreHandle, WorkerCompletion, WriteFailure};
+use yokai_store::{AgentRevision, FakeAdmission, Instance, InstanceError, ReadError, StoreHandle, WorkerCompletion, WriteFailure};
 use yokai_types::{
     ConversationDecision as Decision, ConversationId, ConversationState,
     CreateConversation, FakeFailure, MAX_ACTIVE_RUNS, MessageId, PROGRESS_CAPACITY,
@@ -14,6 +14,12 @@ use crate::fake::FakeModel;
 use crate::Cancellation;
 
 pub use yokai_types::FakeOutcome as ModelOutcome;
+pub(crate) const DIRECT_INSTRUCTIONS_REVISION: &str = "g2-direct-prompt-v1";
+
+/// A confirmed model failure can reach the writer after the model deadline.
+pub(crate) fn failure_settlement_deadline(model_deadline: Instant) -> Instant {
+    model_deadline + Duration::from_secs(2)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -46,6 +52,8 @@ pub(crate) fn send_progress(
 
 /// Runs a model after durable Submit admission, outside the storage writer.
 pub trait ConversationModel: Send + Sync {
+    fn agent_revision(&self) -> Option<AgentRevision> { None }
+
     /// Emit ordered, bounded UTF-8 chunks without waiting past the deadline.
     /// Return a terminal outcome when known, or None if interrupted before one is known.
     fn run(
@@ -106,6 +114,7 @@ pub struct ConversationClient {
     store: StoreHandle,
     dispatch: Arc<Mutex<Dispatch>>,
     model: Arc<dyn ConversationModel>,
+    agent_revision: Option<AgentRevision>,
 }
 
 impl ConversationRuntime {
@@ -123,6 +132,7 @@ impl ConversationRuntime {
         let client = ConversationClient {
             store: instance.store(),
             dispatch: Arc::new(Mutex::new(Dispatch::default())),
+            agent_revision: model.agent_revision(),
             model: Arc::new(model),
         };
         Self { instance: Some(instance), client, close_failed: false }
@@ -281,7 +291,9 @@ impl ConversationClient {
         if gate.closing || gate.panicked {
             return Err(ClientError::Closing);
         }
-        let pending = self.store.submit_worker_message(request.clone(), deadline)?;
+        let pending = self.store.submit_worker_message_with_revision(
+            request.clone(), self.agent_revision.clone(), deadline,
+        )?;
         drop(gate);
         Ok(match pending.wait(deadline)? {
             FakeAdmission::Accepted(worker) => self.start(worker, request, assistant_id, deadline),
@@ -342,7 +354,13 @@ impl ConversationClient {
                 }
                 return;
             };
-            let result = completion_permit.submit(outcome, deadline).and_then(|pending| pending.wait(deadline));
+            let write_deadline = if matches!(&outcome, ModelOutcome::Failed(_)) {
+                failure_settlement_deadline(deadline)
+            } else {
+                deadline
+            };
+            let result = completion_permit.submit(outcome, write_deadline)
+                .and_then(|pending| pending.wait(write_deadline));
             #[cfg(all(windows, feature = "test-api"))]
             if result.is_ok() { crate::local_runtime::test_api::event("writer-confirmed"); }
             let _ = terminal.send(result);

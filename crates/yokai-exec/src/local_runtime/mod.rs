@@ -46,7 +46,7 @@ fn relay(stream: Stream, request: u64, run: i64, delivery: Arc<Delivery>, deadli
     while let Ok(chunk) = stream.progress.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         delivery.send(&delivery.progress, (request, Reply::Progress { run, index: chunk.index, text: chunk.text }));
     }
-    let reply = match stream.completion.wait(deadline) {
+    let reply = match stream.completion.wait(crate::conversation::failure_settlement_deadline(deadline)) {
         Ok(decision) => service::decision_reply(decision),
         Err(StreamError::Store(error)) => service::write_error(error),
         Err(StreamError::WaitExpired) => Reply::error("completion_wait_expired"),

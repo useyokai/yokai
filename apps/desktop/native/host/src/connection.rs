@@ -48,7 +48,7 @@ impl Bridge {
         state.view.setup = setup.as_ref().map(Setup::state);
         state.auto_connect = auto_connect;
         if let Some(c) = store.as_ref().and_then(|s| s.value.conversation.clone()) {
-            state.view.conversation = Some(ConversationView { conversation_id: c, committed: Vec::new(), history_cursor: None, at_history_end: false });
+            state.view.conversation = Some(ConversationView { conversation_id: c, committed: Vec::new(), history_cursor: None, at_history_end: false, history_trimmed: false });
         }
         state.snapshot()?;
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
@@ -231,10 +231,10 @@ impl Worker {
     fn publish(&self, ticket: &mut Ticket, update: impl FnOnce(&mut BridgeState)) -> Result<(), Failure> {
         let mut state = self.shared.0.lock().map_err(|_| Failure::transport())?;
         if !state.matches(*ticket) { return Err(Failure::transport()); }
-        // Reserve room for later bounded failure/availability fields before publication.
+        // Keep the pending turn and leave room for bounded failure and availability fields.
         let old = state.view.clone();
         update(&mut state);
-        if yokai_ipc::encode(&state.view, projection::VIEW_MAX - 1024).is_err() {
+        if projection::fit_history(&mut state.view).is_err() {
             state.view = old;
             return Err(Failure { kind: FailureKind::ProjectionLimit, retained: false });
         }
@@ -247,7 +247,7 @@ impl Worker {
             state.view.draft = s.value.draft.clone();
             state.view.pending = s.value.intent.as_ref().map(|i| projection::pending(&s.value.instance, i));
             if state.view.conversation.is_none() {
-                state.view.conversation = s.value.conversation.as_ref().map(|c| ConversationView { conversation_id:c.clone(), committed:Vec::new(), history_cursor:None, at_history_end:false });
+                state.view.conversation = s.value.conversation.as_ref().map(|c| ConversationView { conversation_id:c.clone(), committed:Vec::new(), history_cursor:None, at_history_end:false, history_trimmed:false });
             }
         })
     }
@@ -549,11 +549,11 @@ impl Worker {
             if let Some((run,(_,text))) = replay.runs.iter().find(|(_, (m,_))| m==&i.message) {
                 if text!=&i.text || i.accepted_run.is_some_and(|r| r!=*run) { return Err(Failure::transport()); }
                 self.operation.accepted_run=Some(*run);
-                if replay.completed_runs.contains(run) || replay.cancelled_runs.contains(run) {
+                if replay.completed_runs.contains(run) || replay.cancelled_runs.contains(run) || replay.failed_runs.contains(run) {
                     self.operation.committed=true;
                     next.intent=None;
                 } else {
-                    let phase = if replay.held_runs.contains(run) || replay.failed_runs.contains(run) { Phase::Held } else { Phase::Accepted };
+                    let phase = if replay.held_runs.contains(run) { Phase::Held } else { Phase::Accepted };
                     let pending=next.intent.as_mut().unwrap(); pending.phase=phase; pending.accepted_run=Some(*run);
                 }
             }
@@ -800,8 +800,8 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod shutdown_tests {
-    use super::{Failure, FailureKind};
+mod tests {
+    use super::*;
 
     #[test]
     fn only_settled_preflight_transport_failures_allow_shutdown_refresh() {
@@ -811,5 +811,61 @@ mod shutdown_tests {
         }
         assert!(!Failure { kind: FailureKind::Authentication, retained: false }.can_refresh_shutdown_session());
         assert!(!Failure { kind: FailureKind::ShutdownUnconfirmed, retained: false }.can_refresh_shutdown_session());
+    }
+
+    #[test]
+    fn publishes_follow_up_and_progress_after_a_maximum_reply() {
+        use crate::intent::Record;
+        use yokai_types::{ConversationId, InstanceId, MAX_RESPONSE_BYTES, MessageId};
+
+        let mut record = Record::empty(InstanceId::from_bytes([1; 16]).to_string());
+        let conversation_id = ConversationId::from_bytes([2; 16]).to_string();
+        record.conversation = Some(conversation_id.clone());
+        let mut state = BridgeState::new(true, String::new(), None);
+        state.view = projection::reconciled(&state.view, &record, ConversationView {
+            conversation_id,
+            committed: vec![CommittedTurn {
+                message_id: MessageId::from_bytes([3; 16]).to_string(),
+                prompt: "Show the maximum-size reply.".into(),
+                reply: Some("λ".repeat(MAX_RESPONSE_BYTES / 2)),
+                failed: false,
+                truncated: false,
+            }],
+            history_cursor: Some("6".into()),
+            at_history_end: true,
+            history_trimmed: false,
+        }).unwrap();
+        let mut ticket = Ticket { generation: state.generation, revision: state.revision };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let worker = Worker {
+            shared: shared.clone(),
+            facts: Arc::new(Mutex::new(NativeFacts::default())),
+            setup: None,
+            enrolled_guard: EnrolledGuard::default(),
+            supervisor: None,
+            runtime: None,
+            store: None,
+            remote: None,
+            authenticated_endpoint: None,
+            operation: OperationFacts::default(),
+        };
+
+        let prompt = "Confirm a new turn still works.";
+        record.begin(prompt.into()).unwrap();
+        worker.publish(&mut ticket, |state| {
+            state.view.pending = record.intent.as_ref().map(|intent| projection::pending(&record.instance, intent));
+        }).map_err(|error| error.kind).expect("publish the follow-up before sending it");
+
+        let progress = "λ".repeat(512);
+        worker.publish(&mut ticket, |state| {
+            state.view.pending.as_mut().unwrap().provisional_reply = Some(progress.clone());
+        }).map_err(|error| error.kind).expect("publish progress for the follow-up");
+
+        let view = shared.0.lock().unwrap().snapshot().unwrap();
+        let pending = view.pending.as_ref().unwrap();
+        assert_eq!(pending.prompt, prompt);
+        assert_eq!(pending.provisional_reply.as_deref(), Some(progress.as_str()));
+        assert!(view.conversation.as_ref().unwrap().committed[0].truncated);
+        assert!(yokai_ipc::encode(&view, projection::VIEW_MAX - 1024).is_ok());
     }
 }

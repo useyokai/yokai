@@ -74,7 +74,7 @@ pub fn accept_command_fault(instance:&Instance,request:crate::CommandRequest,dea
     instance.store().command_fault(request,deadline,fault)
 }
 pub fn submit_message_fault(instance: &Instance, request: yokai_types::SubmitMessage, deadline: std::time::Instant, fault: WriteFault) -> Result<crate::PendingConversation, crate::WriteFailure> {
-    instance.store().conversation_fault(crate::conversation::ConversationWrite::Submit(request), deadline, fault)
+    instance.store().conversation_fault(crate::conversation::ConversationWrite::Submit(request, None), deadline, fault)
 }
 pub fn complete_fake_run_fault(instance: &Instance, request: yokai_types::CompleteFakeRun, deadline: std::time::Instant, fault: WriteFault) -> Result<crate::PendingConversation, crate::WriteFailure> {
     instance.store().conversation_fault(crate::conversation::ConversationWrite::Complete(request), deadline, fault)

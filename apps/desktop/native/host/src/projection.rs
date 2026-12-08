@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use yokai_desktop_contract::*;
+use yokai_types::{MAX_REPLAY_BYTES, MAX_RESPONSE_BYTES};
 #[cfg(any(windows, test))]
 use yokai_ipc::RunStatus;
 use crate::{commands::Action, intent::{id, Intent, Phase, Record}};
@@ -36,8 +37,66 @@ pub fn reconciled(view: &ViewSnapshot, record: &Record, history: ConversationVie
     next.pending = record.intent.as_ref().map(|i| pending(&record.instance, i));
     next.conversation = Some(history);
     next.failure = None;
-    yokai_ipc::encode(&next, VIEW_MAX - 1024).map_err(|_| "Combined replay view exceeds bound.")?;
+    fit_history(&mut next)?;
     Ok(next)
+}
+
+pub(crate) fn fit_history(view: &mut ViewSnapshot) -> Result<(), String> {
+    const LIMIT: usize = VIEW_MAX - 1024;
+    if yokai_ipc::encode(view, LIMIT).is_ok() {
+        return Ok(());
+    }
+    let history = view.conversation.as_mut().ok_or("Missing replay history.")?;
+    let mut turns = std::mem::take(&mut history.committed);
+    let fixed = yokai_ipc::encode(view, LIMIT).map_err(|_| "Combined replay view exceeds bound.")?.len();
+    let mut budget = LIMIT - fixed;
+    let mut kept = 0;
+    for turn in turns.iter_mut().rev() {
+        let size = turn_size(turn)? + usize::from(kept != 0);
+        if size > budget {
+            if kept == 0 && preview_turn(turn, budget)? {
+                kept = 1;
+            }
+            break;
+        }
+        kept += 1;
+        budget -= size;
+    }
+    let omitted = turns.len() - kept;
+    let history = view.conversation.as_mut().ok_or("Missing replay history.")?;
+    history.history_trimmed |= omitted != 0;
+    history.committed = turns.into_iter().skip(omitted).collect();
+    yokai_ipc::encode(view, LIMIT).map(|_| ()).map_err(|_| "Combined replay view exceeds bound.".into())
+}
+
+fn turn_size(turn: &CommittedTurn) -> Result<usize, String> {
+    serde_json::to_vec(turn).map(|bytes| bytes.len()).map_err(|_| "Invalid projected turn.".into())
+}
+
+fn preview_turn(turn: &mut CommittedTurn, budget: usize) -> Result<bool, String> {
+    let prompt = std::mem::take(&mut turn.prompt);
+    let reply = turn.reply.as_mut().map(std::mem::take);
+    turn.truncated = true;
+    let Some(mut room) = budget.checked_sub(turn_size(turn)?) else { return Ok(false); };
+    turn.prompt = json_prefix(prompt, &mut room);
+    turn.reply = reply.map(|text| json_prefix(text, &mut room));
+    Ok(true)
+}
+
+fn json_prefix(mut text: String, room: &mut usize) -> String {
+    let mut length = 0;
+    for character in text.chars() {
+        let cost = match character {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\u{0}'..='\u{1f}' => 6,
+            _ => character.len_utf8(),
+        };
+        let Some(rest) = room.checked_sub(cost) else { break; };
+        *room = rest;
+        length += character.len_utf8();
+    }
+    text.truncate(length);
+    text
 }
 
 pub struct BridgeState {
@@ -373,7 +432,7 @@ pub struct Replay {
 
 impl Replay {
     pub fn new(conversation: String) -> Self {
-        Self { view: ConversationView { conversation_id: conversation, committed: Vec::new(), history_cursor: None, at_history_end: false }, after: 0,
+        Self { view: ConversationView { conversation_id: conversation, committed: Vec::new(), history_cursor: None, at_history_end: false, history_trimmed: false }, after: 0,
             runs: BTreeMap::new(), completed_runs: BTreeSet::new(), cancelled_runs: BTreeSet::new(), held_runs: BTreeSet::new(), failed_runs: BTreeSet::new(), pages: 0, events: 0, bytes: 0, created: false, message_ids: BTreeSet::new() }
     }
 
@@ -384,7 +443,9 @@ impl Replay {
             if event.sequence <= self.after || event.run <= 0 { return Err("Invalid replay order.".into()); }
             self.events += 1; self.after = event.sequence;
             self.bytes += event.text.as_ref().map_or(0, String::len);
-            if self.bytes > VIEW_MAX { return Err("Replay text exceeds view budget.".into()); }
+            // Replay validation uses the existing page and store bounds. The
+            // smaller renderer budget is applied to the display projection.
+            if self.bytes > 8 * MAX_REPLAY_BYTES { return Err("Replay text exceeds replay budget.".into()); }
             match event.kind.as_str() {
                 "created" if !self.created && self.events == 1 && event.message.is_none() && event.text.is_none() => { self.created = true; },
                 "submitted" if self.created => {
@@ -396,25 +457,28 @@ impl Replay {
                 "completed" if self.created => {
                     let assistant = event.message.ok_or("Missing assistant identity.")?; id(&assistant)?;
                     let reply = event.text.ok_or("Missing committed reply.")?;
+                    if reply.is_empty() || reply.len() > MAX_RESPONSE_BYTES { return Err("Invalid committed reply size.".into()); }
                     let (message_id,prompt) = self.runs.get(&event.run).ok_or("Completion without original submission.")?;
                     if !self.message_ids.insert(assistant) || !self.completed_runs.insert(event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) || self.cancelled_runs.contains(&event.run) { return Err("Duplicate or contradictory completion.".into()); }
-                    self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: Some(reply) });
+                    self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: Some(reply), failed: false, truncated: false });
                 }
                 "failed" | "held" | "cancelled" if self.created && event.message.is_none() && event.text.is_none() => {
                     let (message_id, prompt) = self.runs.get(&event.run).ok_or("Terminal event without submission.")?;
                     if self.completed_runs.contains(&event.run) || self.failed_runs.contains(&event.run) || self.held_runs.contains(&event.run) || self.cancelled_runs.contains(&event.run) { return Err("Contradictory terminal replay.".into()); }
                     match event.kind.as_str() {
                         "held" => { self.held_runs.insert(event.run); }
-                        "failed" => { self.failed_runs.insert(event.run); }
+                        "failed" => {
+                            self.failed_runs.insert(event.run);
+                            self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: None, failed: true, truncated: false });
+                        }
                         _ => {
                             self.cancelled_runs.insert(event.run);
-                            self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: None });
+                            self.view.committed.push(CommittedTurn { message_id: message_id.clone(), prompt: prompt.clone(), reply: None, failed: false, truncated: false });
                         }
                     }
                 }
                 _ => return Err("Unknown or inconsistent replay event.".into()),
             }
-            yokai_ipc::encode(&self.view, VIEW_MAX).map_err(|_| "Projected history exceeds bound.")?;
         }
         if after != self.after { return Err("Replay cursor mismatch.".into()); }
         self.view.history_cursor = Some(after.to_string()); self.view.at_history_end = !has_more;

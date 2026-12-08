@@ -91,6 +91,61 @@ fn admission() {
     assert_eq!(counts, (2, 2, 2, 2, 0));
 }
 
+fn agent_revision_binding() {
+    let instance = fixture("agent-revision", 64);
+    let handle = instance.store();
+    let first = id(1);
+    let second = id(2);
+    assert!(matches!(create(&handle, first, "create-a"), Decision::Created { .. }));
+    assert!(matches!(create(&handle, second, "create-b"), Decision::Created { .. }));
+    let revision_a = store::AgentRevision::for_model("direct-v1", "ollama", "127.0.0.1:11434", "model-a");
+    let revision_b = store::AgentRevision::for_model("direct-v1", "ollama", "127.0.0.1:11434", "model-b");
+    assert_ne!(revision_a, revision_b);
+
+    let submit = |store: &StoreHandle, request, revision| {
+        store.submit_worker_message_with_revision(request, revision, deadline())
+            .unwrap().wait(deadline()).unwrap()
+    };
+    let original = request(first, 3, "submit-a", "original");
+    let store::FakeAdmission::Accepted(worker) = submit(&handle, original.clone(), Some(revision_a.clone()))
+        else { panic!("expected a worker permit for A"); };
+    let completed = worker.ticket();
+    assert_eq!(worker.submit(completion(completed, 4, "reply").outcome, deadline())
+        .unwrap().wait(deadline()).unwrap(), Decision::Completed { run_id: completed.run_id });
+    let interrupted = request(first, 5, "submit-interrupted", "interrupted");
+    let store::FakeAdmission::Accepted(worker) = submit(&handle, interrupted.clone(), Some(revision_a.clone()))
+        else { panic!("expected an interrupted worker permit for A"); };
+    let held = worker.ticket();
+    drop(worker);
+    let root = instance.root().to_owned();
+    instance.close().unwrap();
+
+    let reopened = store::open_instance(&root).unwrap();
+    let handle = reopened.store();
+    assert!(matches!(submit(&handle, original, Some(revision_b.clone())),
+        store::FakeAdmission::Decision(Decision::Duplicate { run_id, state: RunState::Completed })
+        if run_id == completed.run_id));
+    assert!(matches!(submit(&handle, interrupted, Some(revision_b.clone())),
+        store::FakeAdmission::Decision(Decision::Duplicate { run_id, state: RunState::Held })
+        if run_id == held.run_id));
+    let store::FakeAdmission::Accepted(worker) = submit(&handle,
+        request(second, 6, "submit-b", "new prompt"), Some(revision_b.clone()))
+        else { panic!("expected a worker permit for B"); };
+    let new = worker.ticket();
+    worker.submit(completion(new, 7, "new reply").outcome, deadline()).unwrap().wait(deadline()).unwrap();
+    let legacy = accepted(self::submit(&handle, request(second, 8, "submit-legacy", "legacy")));
+    reopened.close().unwrap();
+
+    let conn = rusqlite::Connection::open_with_flags(root.join("instance.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let saved = |run| conn.query_row("SELECT agent_revision FROM runs WHERE run_id=?1",
+        [run], |row| row.get::<_, String>(0)).unwrap();
+    assert_eq!(saved(completed.run_id), revision_a.as_str());
+    assert_eq!(saved(held.run_id), revision_a.as_str());
+    assert_eq!(saved(new.run_id), revision_b.as_str());
+    assert_eq!(saved(legacy.run_id), "rev-1");
+}
+
 fn concurrency() {
     let instance = fixture("concurrency", 64);
     let handle = instance.store();
@@ -394,7 +449,7 @@ fn main() -> ExitCode {
     println!("{}", protection.line());
     if !protection.permits_checks() { return ExitCode::FAILURE; }
     let mut failed = false;
-    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages), ("G2-CANCEL", cancellation_order)] {
+    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages), ("G2-CANCEL", cancellation_order), ("G2-AGENT-REVISION", agent_revision_binding)] {
         if std::panic::catch_unwind(check).is_err() {
             println!("CHECK {id} FAIL");
             failed = true;

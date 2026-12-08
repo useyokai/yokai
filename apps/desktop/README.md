@@ -29,6 +29,14 @@ companion. It uses a trusted, local-only Ollama server at
 `127.0.0.1:11434` for each submitted message. A provider failure surfaces
 as a failed turn. Ordinary builds continue to use the deterministic fake.
 
+Before submitting, select an installed local model and disable cloud
+features in the Ollama server. Set `OLLAMA_NO_CLOUD=1` in the environment
+that launches Ollama, or set `"disable_ollama_cloud": true` in
+`~/.ollama/server.json`. Restart Ollama and verify its startup log shows
+`Ollama cloud disabled: true`. Connection to loopback relies on that
+server configuration for local-only inference.
+[Ollama local-only setup](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+
 Choose **File > Shut down runtime** to stop the runtime. Yokai checks the
 connection and can refresh an expired session on the same runtime. Use
 **Quit Yokai** to exit after the app shows **Runtime stopped**. **Runtime

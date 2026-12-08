@@ -14,6 +14,56 @@ const WAIT: Duration = Duration::from_secs(5);
 const PART: &str = "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}\n";
 const DONE: &str = "{\"message\":{\"role\":\"assistant\",\"content\":\"🦊\"},\"done\":true}\n";
 
+#[test]
+fn agent_revision_binds_the_model_and_connection() {
+    let revision = |endpoint: &str, model: &str| {
+        OllamaModel::new(endpoint.parse().unwrap(), model).unwrap().agent_revision().unwrap()
+    };
+    let original = revision("127.0.0.1:11434", "model-a");
+    assert_eq!(original, revision("127.0.0.1:11434", "model-a"));
+    assert_ne!(original, revision("127.0.0.1:11434", "model-b"));
+    assert_ne!(original, revision("127.0.0.1:11441", "model-a"));
+    assert_eq!(original.as_str().len(), 64);
+}
+
+#[test]
+fn stalled_ollama_turn_records_failure_and_releases_the_conversation() {
+    use crate::{ConversationRuntime, Submission};
+    use yokai_types::{ConversationDecision as Decision, CreateConversation, RunState};
+
+    let (address, server) = serve(|mut stream| {
+        read_request(&mut stream);
+        write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n{:x}\r\n{PART}\r\n", PART.len()).unwrap();
+        stream.flush().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        let _ = stream.read(&mut [0; 1]);
+    });
+    let fixture = std::env::temp_dir().join(yokai_platform::random_instance_id().unwrap().to_string());
+    std::fs::create_dir(&fixture).unwrap();
+    let instance = yokai_store::create_instance(&fixture).unwrap();
+    let mut runtime = ConversationRuntime::with_model(instance, OllamaModel::new(address, "local-test:tag").unwrap());
+    let client = runtime.handle();
+    let conversation = ConversationId::from_bytes([1; 16]);
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    assert!(matches!(client.create_conversation(CreateConversation {
+        command_id: CommandId::new("deadline-create").unwrap(), conversation_id: conversation,
+    }, deadline()).unwrap(), Decision::Created { .. }));
+    let Submission::Streaming { ticket, stream } = client.submit_message(
+        request(), MessageId::from_bytes([3; 16]), deadline(),
+    ).unwrap() else { panic!("expected an admitted turn"); };
+    assert_eq!(stream.progress.recv_timeout(WAIT).unwrap().text, "Hello ");
+    assert_eq!(stream.completion.wait(Instant::now() + Duration::from_secs(15)).unwrap(),
+        Decision::Failed { run_id: ticket.run_id, reason: FakeFailure::Adapter });
+    assert_eq!(client.read_conversation(conversation, deadline()).unwrap().unwrap().latest_run,
+        Some((ticket.run_id, RunState::Failed)));
+    server.join().unwrap();
+    let next = SubmitMessage::new(CommandId::new("deadline-next").unwrap(), conversation,
+        MessageId::from_bytes([4; 16]), "Another prompt").unwrap();
+    assert!(matches!(client.submit_message(next, MessageId::from_bytes([5; 16]), deadline()).unwrap(),
+        Submission::Streaming { .. }));
+    runtime.close(deadline()).unwrap();
+}
+
 fn serve(handler: impl FnOnce(TcpStream) + Send + 'static) -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
