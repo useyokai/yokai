@@ -93,6 +93,10 @@ impl Remote {
         Ok(id)
     }
 
+    pub fn reply_available(&self) -> Result<bool, IoError> {
+        self.transport.pipe.available().map(|bytes| bytes != 0)
+    }
+
     pub fn receive(&mut self, end: Instant) -> Result<Frame<Reply>, IoError> {
         // A queued final frame may remain readable briefly after the peer exits.
         let reply: Frame<Reply> = read_frame(&self.transport.pipe, RESPONSE_MAX, end, end)?;

@@ -19,6 +19,15 @@ pub struct Intent {
     pub text: String,
     pub phase: Phase,
     pub accepted_run: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<CancelIntent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelIntent {
+    pub command: String,
+    pub epoch: i64,
 }
 
 impl Intent {
@@ -44,7 +53,7 @@ pub fn id(value: &str) -> Result<(), String> {
     value.parse::<yokai_types::InstanceId>().map(|_| ()).map_err(|_| "Invalid identity.".into())
 }
 
-fn nonce() -> Result<String, String> {
+pub(crate) fn nonce() -> Result<String, String> {
     yokai_platform::random_instance_id().map(|v| v.to_string()).map_err(|_| "Identity generation failed.".into())
 }
 
@@ -62,6 +71,14 @@ impl Record {
         if let Some(i) = &self.intent {
             id(&i.conversation)?; id(&i.message)?; id(&i.submit_command)?;
             if let Some(c) = &i.create_command { id(c)?; }
+            if let Some(cancel) = &i.cancel {
+                id(&cancel.command)?;
+                if cancel.epoch < 1 || !matches!(i.phase, Phase::Accepted | Phase::Held)
+                    || cancel.command == i.submit_command || i.create_command.as_ref() == Some(&cancel.command)
+                {
+                    return Err("Invalid restored Cancel intent.".into());
+                }
+            }
             if self.conversation.as_ref() != Some(&i.conversation) || i.text.trim().is_empty()
                 || i.text.len() > MAX_TEXT_BYTES || i.accepted_run.is_some_and(|r| r <= 0)
                 || (matches!(i.phase, Phase::Accepted | Phase::Held) && i.accepted_run.is_none())
@@ -95,7 +112,7 @@ impl Record {
         }
         let create_command = if self.conversation.is_none() { Some(nonce()?) } else { None };
         let conversation = match &self.conversation { Some(c) => c.clone(), None => nonce()? };
-        let intent = Intent { create_command, submit_command: nonce()?, conversation: conversation.clone(), message: nonce()?, text, phase: Phase::Prepared, accepted_run: None };
+        let intent = Intent { create_command, submit_command: nonce()?, conversation: conversation.clone(), message: nonce()?, text, phase: Phase::Prepared, accepted_run: None, cancel: None };
         self.conversation = Some(conversation);
         self.intent = Some(intent);
         self.draft.clear();

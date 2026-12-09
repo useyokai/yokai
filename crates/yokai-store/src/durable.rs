@@ -5,6 +5,29 @@ use rusqlite::{Connection,OptionalExtension,params};
 use sha2::{Digest,Sha256};
 use yokai_types::CommandId;
 
+/// An immutable runtime configuration identifier for a model turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRevision(String);
+
+impl AgentRevision {
+    pub fn for_model(instructions: &str, provider: &str, connection: &str, model: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"yokai.agent-revision.v1\0");
+        for value in [instructions, provider, connection, model] {
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value.as_bytes());
+        }
+        let mut id = String::with_capacity(64);
+        for byte in hash.finalize() {
+            use fmt::Write as _;
+            let _ = write!(id, "{byte:02x}");
+        }
+        Self(id)
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
 /// Clients persist the ID before sending and retry every non-definite result with
 /// the same ID and canonical bytes. Canonicalization is the caller's responsibility;
 /// a new encoding requires a new operation version. No command dispatch is performed.

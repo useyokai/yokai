@@ -2,22 +2,25 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::time::Instant;
 use yokai_types::{
-    CONVERSATION_OP_VERSION, CompleteFakeRun, ConversationDecision as Decision, ConversationEvent,
+    CONVERSATION_OP_VERSION, CancelRun, CompleteFakeRun, ConversationDecision as Decision, ConversationEvent,
     ConversationEventKind as Event, ConversationId, ConversationMessage, ConversationState,
     CreateConversation, FakeFailure, FakeOutcome, InstanceId, MAX_ACTIVE_RUNS, MAX_REPLAY_BYTES, MessageId,
     ReplayCursor, ReplayPage, RunState, RunTicket, SubmitMessage,
 };
 
-use crate::{AcceptOutcome, CommandRequest, PendingWrite, StoreHandle, WriteFailure, durable};
+use crate::{AcceptOutcome, AgentRevision, CommandRequest, PendingWrite, StoreHandle, WriteFailure, durable};
 
 const CREATE: &str = "conversation.create";
 const SUBMIT: &str = "conversation.submit";
+const CANCEL: &str = "conversation.cancel";
 const FAKE: &str = "conversation.fake";
 const CREATED: &str = "conversation.created";
 const SUBMITTED: &str = "conversation.submitted";
 const COMPLETED: &str = "conversation.completed";
 const FAILED: &str = "conversation.failed";
 const HELD: &str = "run.held";
+const CANCELLED: &str = "conversation.cancelled";
+const CANCEL_RESULT: &str = "conversation.cancel_result";
 
 pub struct PendingConversation {
     pub(crate) inner: PendingWrite,
@@ -72,7 +75,8 @@ impl WorkerCompletion {
 
 pub(crate) enum ConversationWrite {
     Create(CreateConversation),
-    Submit(SubmitMessage),
+    Submit(SubmitMessage, Option<AgentRevision>),
+    Cancel(CancelRun),
     Complete(CompleteFakeRun),
     CompleteWorker(CompleteFakeRun),
 }
@@ -81,7 +85,8 @@ impl ConversationWrite {
     pub(crate) fn apply(&self, conn: &Connection, instance_id: InstanceId) -> rusqlite::Result<(Decision, bool)> {
         match self {
             Self::Create(request) => create(conn, request),
-            Self::Submit(request) => submit(conn, instance_id, request),
+            Self::Submit(request, revision) => submit(conn, instance_id, request, revision.as_ref()),
+            Self::Cancel(request) => cancel(conn, request),
             Self::Complete(request) => complete(conn, instance_id, request, false),
             Self::CompleteWorker(request) => complete(conn, instance_id, request, true),
         }
@@ -113,7 +118,9 @@ fn create(conn: &Connection, request: &CreateConversation) -> rusqlite::Result<(
     Ok((Decision::Created { run_id }, true))
 }
 
-fn submit(conn: &Connection, instance_id: InstanceId, request: &SubmitMessage) -> rusqlite::Result<(Decision, bool)> {
+fn submit(
+    conn: &Connection, instance_id: InstanceId, request: &SubmitMessage, revision: Option<&AgentRevision>,
+) -> rusqlite::Result<(Decision, bool)> {
     let id = request.conversation_id.as_bytes().as_slice();
     let command = CommandRequest::new(request.command_id.clone(), SUBMIT, CONVERSATION_OP_VERSION, &request.canonical_payload())
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -154,11 +161,60 @@ fn submit(conn: &Connection, instance_id: InstanceId, request: &SubmitMessage) -
     }
 
     let (run_id, epoch) = durable::insert(conn, &command)?;
+    if let Some(revision) = revision {
+        changed_one(conn.execute("UPDATE runs SET agent_revision=?2 WHERE run_id=?1",
+            params![run_id, revision.as_str()])?)?;
+    }
     conn.execute("INSERT INTO conversation_runs VALUES(?1,?2,1)", params![run_id, id])?;
     insert_message(conn, run_id, request.message_id, "user", request.text())?;
     admit_records(conn, run_id, epoch, FAKE)?;
     event(conn, run_id, SUBMITTED, "", epoch)?;
     Ok((Decision::Accepted(RunTicket { instance_id, conversation_id: request.conversation_id, run_id, epoch }), true))
+}
+
+fn cancel(conn: &Connection, request: &CancelRun) -> rusqlite::Result<(Decision, bool)> {
+    let command = CommandRequest::new(
+        request.command_id.clone(), CANCEL, CONVERSATION_OP_VERSION, &request.canonical_payload(),
+    ).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let target = request.run_id;
+    if let Some(existing) = durable::lookup(conn, &command)? {
+        let decision = match existing {
+            AcceptOutcome::Duplicate { run_id } => {
+                let result: String = conn.query_row(
+                    "SELECT detail FROM events WHERE run_id=?1 AND kind=?2", params![run_id, CANCEL_RESULT], |row| row.get(0),
+                )?;
+                match result.as_str() {
+                    "cancelled" => Decision::Cancelled { run_id: target },
+                    "already_completed" => Decision::AlreadyCompleted { run_id: target },
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                }
+            }
+            _ => Decision::Conflict,
+        };
+        return Ok((decision, false));
+    }
+    let Some((state, admitted_epoch)) = run(conn, request.conversation_id, target)? else {
+        return Ok((Decision::NotFound, false));
+    };
+    let epoch: i64 = conn.query_row("SELECT epoch FROM runtime_epoch WHERE id=1", [], |row| row.get(0))?;
+    if request.epoch != epoch || admitted_epoch != Some(epoch) {
+        return Ok((Decision::StaleRun, false));
+    }
+    let (decision, detail) = match state {
+        RunState::Open => {
+            finish_records(conn, target, "Cancelled", "Cancelled")?;
+            changed_one(conn.execute("UPDATE conversation_runs SET active=0 WHERE run_id=?1 AND active=1", [target])?)?;
+            event(conn, target, CANCELLED, "", epoch)?;
+            (Decision::Cancelled { run_id: target }, "cancelled")
+        }
+        RunState::Completed => (Decision::AlreadyCompleted { run_id: target }, "already_completed"),
+        _ => return Ok((Decision::StaleRun, false)),
+    };
+    let (record, epoch) = durable::insert(conn, &command)?;
+    admit_records(conn, record, epoch, CANCEL)?;
+    finish_records(conn, record, "Completed", "Done")?;
+    event(conn, record, CANCEL_RESULT, detail, epoch)?;
+    Ok((decision, true))
 }
 
 fn complete(
@@ -176,6 +232,9 @@ fn complete(
     };
     if admitted_epoch != Some(epoch) || state == RunState::Held {
         return Ok((Decision::StaleRun, false));
+    }
+    if state == RunState::Cancelled {
+        return Ok((Decision::Cancelled { run_id }, false));
     }
     if state != RunState::Open {
         let equivalent = match (&request.outcome, state) {
@@ -286,6 +345,7 @@ fn run_state(row: &Row<'_>, status: usize, admission: usize) -> rusqlite::Result
         ("Open", "Admitted") => Ok(RunState::Open),
         ("Completed", "Admitted") => Ok(RunState::Completed),
         ("Failed", "Admitted") => Ok(RunState::Failed),
+        ("Cancelled", "Admitted") => Ok(RunState::Cancelled),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
@@ -342,7 +402,7 @@ const REPLAY_FROM: &str =
      LEFT JOIN conversation_messages AS m ON m.run_id=e.run_id AND m.role=CASE e.kind
          WHEN 'conversation.submitted' THEN 'user' WHEN 'conversation.completed' THEN 'assistant' END
      WHERE ((c.conversation_id=?1 AND e.kind='conversation.created')
-         OR (cr.conversation_id=?1 AND e.kind IN ('conversation.submitted','conversation.completed','conversation.failed','run.held')))";
+         OR (cr.conversation_id=?1 AND e.kind IN ('conversation.submitted','conversation.completed','conversation.failed','conversation.cancelled','run.held')))";
 
 pub(crate) fn replay(conn: &Connection, cursor: ReplayCursor, limit: usize) -> rusqlite::Result<ReplayRead> {
     // The reader rolls this transaction back after the request. Cursor validation
@@ -390,6 +450,7 @@ fn replay_event(row: &Row<'_>) -> rusqlite::Result<ConversationEvent> {
         COMPLETED => Event::Completed(read_message(row)?),
         FAILED => Event::Failed(parse_failure(row.get_ref(3)?.as_str()?)?),
         HELD => Event::Held,
+        CANCELLED => Event::Cancelled,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     Ok(ConversationEvent { sequence: row.get(0)?, run_id: row.get(1)?, kind })

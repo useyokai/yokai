@@ -21,25 +21,34 @@ const pending = $derived(snapshot?.pending);
 
 <MessageScroller labelledBy="conversation-title">
   <div class="chat-column transcript">
-    {#if conversation && !conversation.at_history_end}
+    {#if conversation && (!conversation.at_history_end || conversation.history_trimmed)}
       <Marker variant="separator"
         >This view shows part of the conversation history.</Marker
       >
     {/if}
     {#each conversation?.committed ?? [] as turn (turn.message_id)}
-      <div class="turn" role="group" aria-label="Committed exchange">
+      {@const status = turn.failed ? 'Failed' : 'Cancelled'}
+      <div class="turn" role="group" aria-label={turn.reply === null ? `${status} exchange` : 'Committed exchange'}>
         <Message align="end" speaker="You">
           <Bubble><p class="message-text">{turn.prompt}</p></Bubble>
           {#snippet footer()}
             <CopyMessage text={turn.prompt} />
           {/snippet}
         </Message>
-        <Message speaker="Yokai" {avatar}>
-          <p class="message-text reply-text">{turn.reply}</p>
-          {#snippet footer()}
-            <CopyMessage text={turn.reply} />
-          {/snippet}
-        </Message>
+        {#if turn.reply !== null}
+          {@const reply = turn.reply}
+          <Message speaker="Yokai" {avatar}>
+            <p class="message-text reply-text">{reply}</p>
+            {#snippet footer()}
+              <CopyMessage text={reply} />
+            {/snippet}
+          </Message>
+        {:else}
+          <p class="pending-phase">{status}</p>
+        {/if}
+        {#if turn.truncated}
+          <p class="pending-phase">Preview shortened</p>
+        {/if}
       </div>
     {/each}
     {#if pending}

@@ -6,6 +6,7 @@ import {
   type ViewSnapshot,
 } from './generated/desktop-contract';
 import Composer from './components/Composer.svelte';
+import Button from './components/Button.svelte';
 import ConnectionStatus from './components/ConnectionStatus.svelte';
 import Conversation from './components/Conversation.svelte';
 import FirstRun from './components/FirstRun.svelte';
@@ -13,6 +14,7 @@ import FirstRun from './components/FirstRun.svelte';
 type Action =
   | 'connect'
   | 'submit'
+  | 'cancel'
   | 'reconcile'
   | 'saveDraft'
   | 'createInstance'
@@ -119,6 +121,9 @@ async function act(action: Action) {
   actionBusy = true;
   feedback = '';
   const text = draft;
+  const cancelSubmit = snapshot?.availability.cancel
+    ? snapshot.pending?.submit_command_id
+    : undefined;
   const version = editVersion;
   try {
     await poll;
@@ -152,6 +157,10 @@ async function act(action: Action) {
       case 'reconcile':
         if (!allowed?.reconcile) return;
         next = await desktop.reconcile();
+        break;
+      case 'cancel':
+        if (!cancelSubmit || !visibleSnapshot || document.hidden) return;
+        next = await desktop.cancel(cancelSubmit);
         break;
       case 'saveDraft':
         if (
@@ -215,6 +224,12 @@ async function act(action: Action) {
             onconnect={() => void act('connect')}
             onreconcile={() => void act('reconcile')}
           />
+          {#if snapshot?.availability.cancel && visibleSnapshot && !degraded}
+            <Button disabled={actionBusy} onclick={() => void act('cancel')}>Cancel</Button>
+          {/if}
+          {#if snapshot?.cancel_already_completed}
+            <p role="status">Already completed</p>
+          {/if}
           <Composer
             {draft}
             {bytes}

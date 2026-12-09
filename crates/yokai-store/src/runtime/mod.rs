@@ -165,13 +165,24 @@ impl StoreHandle {
     }
 
     pub fn submit_message(&self, request: SubmitMessage, deadline: Instant) -> Result<crate::PendingConversation, WriteFailure> {
-        self.submit_conversation(ConversationWrite::Submit(request), deadline)
+        self.submit_conversation(ConversationWrite::Submit(request, None), deadline)
     }
 
     /// The runtime requests a single worker permit with durable admission.
     pub fn submit_worker_message(&self, request: SubmitMessage, deadline: Instant) -> Result<crate::PendingFakeRun, WriteFailure> {
-        let pending = self.submit_message(request, deadline)?;
+        self.submit_worker_message_with_revision(request, None, deadline)
+    }
+
+    /// Bind the runtime's model configuration in the original Submit transaction.
+    pub fn submit_worker_message_with_revision(
+        &self, request: SubmitMessage, revision: Option<crate::AgentRevision>, deadline: Instant,
+    ) -> Result<crate::PendingFakeRun, WriteFailure> {
+        let pending = self.submit_conversation(ConversationWrite::Submit(request, revision), deadline)?;
         Ok(crate::PendingFakeRun { pending, store: self.clone() })
+    }
+
+    pub fn cancel_run(&self, request: yokai_types::CancelRun, deadline: Instant) -> Result<crate::PendingConversation, WriteFailure> {
+        self.submit_conversation(ConversationWrite::Cancel(request), deadline)
     }
 
     pub fn complete_fake_run(&self, request: CompleteFakeRun, deadline: Instant) -> Result<crate::PendingConversation, WriteFailure> {

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use yokai_store::{self as store, Certainty, Instance, StoreHandle, StoreOptions, WriteReason};
-use yokai_types::{AssistantResponse, CommandId, CompleteFakeRun, ConversationDecision as Decision,
+use yokai_types::{AssistantResponse, CancelRun, CommandId, CompleteFakeRun, ConversationDecision as Decision,
     ConversationEventKind, ConversationId, CreateConversation, FakeOutcome, MessageId, ReplayCursor,
     RunState, RunTicket, SubmitMessage};
 
@@ -89,6 +89,61 @@ fn admission() {
         "SELECT (SELECT count(*) FROM commands), (SELECT count(*) FROM runs), (SELECT count(*) FROM jobs), (SELECT count(*) FROM conversation_messages), (SELECT count(*) FROM conversation_runs WHERE active=1)",
         [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).unwrap();
     assert_eq!(counts, (2, 2, 2, 2, 0));
+}
+
+fn agent_revision_binding() {
+    let instance = fixture("agent-revision", 64);
+    let handle = instance.store();
+    let first = id(1);
+    let second = id(2);
+    assert!(matches!(create(&handle, first, "create-a"), Decision::Created { .. }));
+    assert!(matches!(create(&handle, second, "create-b"), Decision::Created { .. }));
+    let revision_a = store::AgentRevision::for_model("direct-v1", "ollama", "127.0.0.1:11434", "model-a");
+    let revision_b = store::AgentRevision::for_model("direct-v1", "ollama", "127.0.0.1:11434", "model-b");
+    assert_ne!(revision_a, revision_b);
+
+    let submit = |store: &StoreHandle, request, revision| {
+        store.submit_worker_message_with_revision(request, revision, deadline())
+            .unwrap().wait(deadline()).unwrap()
+    };
+    let original = request(first, 3, "submit-a", "original");
+    let store::FakeAdmission::Accepted(worker) = submit(&handle, original.clone(), Some(revision_a.clone()))
+        else { panic!("expected a worker permit for A"); };
+    let completed = worker.ticket();
+    assert_eq!(worker.submit(completion(completed, 4, "reply").outcome, deadline())
+        .unwrap().wait(deadline()).unwrap(), Decision::Completed { run_id: completed.run_id });
+    let interrupted = request(first, 5, "submit-interrupted", "interrupted");
+    let store::FakeAdmission::Accepted(worker) = submit(&handle, interrupted.clone(), Some(revision_a.clone()))
+        else { panic!("expected an interrupted worker permit for A"); };
+    let held = worker.ticket();
+    drop(worker);
+    let root = instance.root().to_owned();
+    instance.close().unwrap();
+
+    let reopened = store::open_instance(&root).unwrap();
+    let handle = reopened.store();
+    assert!(matches!(submit(&handle, original, Some(revision_b.clone())),
+        store::FakeAdmission::Decision(Decision::Duplicate { run_id, state: RunState::Completed })
+        if run_id == completed.run_id));
+    assert!(matches!(submit(&handle, interrupted, Some(revision_b.clone())),
+        store::FakeAdmission::Decision(Decision::Duplicate { run_id, state: RunState::Held })
+        if run_id == held.run_id));
+    let store::FakeAdmission::Accepted(worker) = submit(&handle,
+        request(second, 6, "submit-b", "new prompt"), Some(revision_b.clone()))
+        else { panic!("expected a worker permit for B"); };
+    let new = worker.ticket();
+    worker.submit(completion(new, 7, "new reply").outcome, deadline()).unwrap().wait(deadline()).unwrap();
+    let legacy = accepted(self::submit(&handle, request(second, 8, "submit-legacy", "legacy")));
+    reopened.close().unwrap();
+
+    let conn = rusqlite::Connection::open_with_flags(root.join("instance.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let saved = |run| conn.query_row("SELECT agent_revision FROM runs WHERE run_id=?1",
+        [run], |row| row.get::<_, String>(0)).unwrap();
+    assert_eq!(saved(completed.run_id), revision_a.as_str());
+    assert_eq!(saved(held.run_id), revision_a.as_str());
+    assert_eq!(saved(new.run_id), revision_b.as_str());
+    assert_eq!(saved(legacy.run_id), "rev-1");
 }
 
 fn concurrency() {
@@ -344,12 +399,57 @@ fn replay_pages() {
     instance.close().unwrap();
 }
 
+fn cancellation_order() {
+    let instance = fixture("cancel", 64);
+    let handle = instance.store();
+    let conversation = id(6);
+    create(&handle, conversation, "create");
+    for complete_first in [false, true] {
+        let suffix = u8::from(complete_first);
+        let permit = worker(&handle, request(conversation, 10 + suffix, &format!("submit-{suffix}"), "hello"));
+        let ticket = permit.ticket();
+        let run_id = ticket.run_id;
+        let cancel = CancelRun { command_id: command(&format!("cancel-{suffix}")), conversation_id: conversation, run_id, epoch: ticket.epoch };
+        let write_cancel = |value| handle.cancel_run(value, deadline()).unwrap().wait(deadline()).unwrap();
+        assert_eq!(write_cancel(CancelRun { epoch: ticket.epoch + 1, ..cancel.clone() }), Decision::StaleRun);
+        assert_eq!(write_cancel(CancelRun { conversation_id: id(7), ..cancel.clone() }), Decision::NotFound);
+        let finish = || permit.submit(completion(ticket, 20 + suffix, "answer").outcome, deadline()).unwrap().wait(deadline()).unwrap();
+        let result = if complete_first {
+            assert_eq!(finish(), Decision::Completed { run_id });
+            Decision::AlreadyCompleted { run_id }
+        } else {
+            assert_eq!(write_cancel(cancel.clone()), Decision::Cancelled { run_id });
+            assert_eq!(finish(), Decision::Cancelled { run_id });
+            Decision::Cancelled { run_id }
+        };
+        assert_eq!(write_cancel(cancel.clone()), result);
+        assert_eq!(write_cancel(CancelRun { epoch: ticket.epoch + 1, ..cancel }), Decision::Conflict);
+    }
+    let events = handle.replay_events(conversation, ReplayCursor::start(instance.id(), conversation), 20, deadline())
+        .unwrap().wait(deadline()).unwrap().events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[2].kind, ConversationEventKind::Cancelled);
+    assert!(matches!(&events[4].kind, ConversationEventKind::Completed(reply) if reply.text == "answer"));
+
+    let ticket = accepted(submit(&handle, request(conversation, 42, "submit-uncertain", "retained")));
+    let cancel = CancelRun { command_id: command("cancel-uncertain"), conversation_id: conversation, run_id: ticket.run_id, epoch: ticket.epoch };
+    let fault = store::test_api::WriteFault::Commit { code: rusqlite::ffi::SQLITE_IOERR, actually_commit: true };
+    let result = store::test_api::cancel_run_fault(&instance, cancel.clone(), deadline(), fault).unwrap().wait(deadline());
+    assert_eq!(result.unwrap_err().certainty, Certainty::OutcomeUnknown);
+    let root = instance.root().to_owned();
+    instance.close().unwrap();
+    let reopened = store::open_instance(&root).unwrap();
+    let handle = reopened.store();
+    assert_eq!(handle.cancel_run(cancel, deadline()).unwrap().wait(deadline()).unwrap(), Decision::Cancelled { run_id: ticket.run_id });
+    reopened.close().unwrap();
+}
+
 fn main() -> ExitCode {
     let protection = yokai_testsupport::make_non_dumpable();
     println!("{}", protection.line());
     if !protection.permits_checks() { return ExitCode::FAILURE; }
     let mut failed = false;
-    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages)] {
+    for (id, check) in [("M1-ADMIT", admission as fn()), ("M1-RACE", concurrency), ("M1-CERTAINTY", certainty), ("M1-COMPLETION-CAPACITY", completion_capacity), ("M1-WRITER-WAKEUP", writer_wakes_for_both_queues), ("M1-TIMEOUT", wait_timeout), ("M1-REPLAY", replay_pages), ("G2-CANCEL", cancellation_order), ("G2-AGENT-REVISION", agent_revision_binding)] {
         if std::panic::catch_unwind(check).is_err() {
             println!("CHECK {id} FAIL");
             failed = true;
